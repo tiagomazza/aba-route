@@ -3,6 +3,24 @@ import pandas as pd
 import re
 import unicodedata
 from datetime import datetime, timedelta
+from supabase import Client, create_client
+
+
+@st.cache_resource
+def init_supabase() -> Client:
+    url = st.secrets.get("SUPABASE_URL") or os.environ.get("SUPABASE_URL")
+    key = st.secrets.get("SUPABASE_KEY") or os.environ.get("SUPABASE_KEY")
+
+    if not url or not key:
+        st.error(
+            "Credenciais do Supabase em falta. Configure `SUPABASE_URL` e "
+            "`SUPABASE_KEY` em `.streamlit/secrets.toml` ou nas variáveis de ambiente."
+        )
+        st.stop()
+
+    return create_client(url, key)
+
+
 
 st.set_page_config(
     page_title="ABA-Route",
@@ -13,6 +31,7 @@ st.set_page_config(
 
 st.title("ABA-Route")
 
+supabase = init_supabase()
 # URLs diretos (Raw) dos ficheiros CSV no GitHub
 URL_CLIENTES = "https://raw.githubusercontent.com/tiagomazza/aba-route/main/clientes.csv"
 URL_SAGE = "https://raw.githubusercontent.com/tiagomazza/aba-sales/main/data/SAGE.csv"

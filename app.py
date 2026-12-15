@@ -17,6 +17,7 @@ st.set_page_config(
 st.title("ABA-Route")
 
 # URLs diretos (Raw) dos ficheiros CSV no GitHub
+# URL_CLIENTES é usado apenas para subir/sincronizar dados com o Supabase
 URL_CLIENTES = "https://raw.githubusercontent.com/tiagomazza/aba-route/main/clientes.csv"
 URL_SAGE = "https://raw.githubusercontent.com/tiagomazza/aba-sales/main/data/SAGE.csv"
 ENCODING = "latin-1"
@@ -33,7 +34,7 @@ COLUNAS_OBRIGATORIAS_CLIENTES = [
     "Cód.Postal",
 ]
 
-# Mapeamento das colunas tratadas do CSV para as colunas da tabela `clientes` no Supabase
+# Mapeamento das colunas do CSV para as colunas da tabela `clientes` no Supabase
 MAPA_COLUNAS_CLIENTES_SUPABASE = {
     "Cliente": "numero",
     "Número": "numero",
@@ -45,6 +46,8 @@ MAPA_COLUNAS_CLIENTES_SUPABASE = {
     "Telemóvel": "telemovel",
     "Telemovel": "telemovel",
     "Vendedor": "vendedor",
+    "Inactivo": "inactivo",
+    "Inativo": "inactivo",
     "Cód.Postal": "cod_postal",
     "Cod.Postal": "cod_postal",
     "Cód. Postal": "cod_postal",
@@ -53,7 +56,7 @@ MAPA_COLUNAS_CLIENTES_SUPABASE = {
     "Codigo Postal": "cod_postal",
 }
 
-# Colunas no Supabase que costumam ser numéricas (bigint/int) e não aceitam ""
+# Colunas numéricas (bigint/int) na tabela `clientes` do Supabase
 COLUNAS_NUMERICAS_SUPABASE = {"numero", "telefone", "telemovel", "cod_postal"}
 
 
@@ -120,6 +123,11 @@ def sanitizar_registos_supabase(registos: list[dict]) -> list[dict]:
     for reg in registos:
         novo_reg = {}
         for chave, valor in reg.items():
+            # `inactivo` (booleano no Supabase) deve ir sempre como None (NULL), mesmo com 0 ou 1 no CSV
+            if chave == "inactivo":
+                novo_reg[chave] = None
+                continue
+
             if valor is None or (isinstance(valor, float) and pd.isna(valor)):
                 novo_reg[chave] = None
                 continue
@@ -134,7 +142,6 @@ def sanitizar_registos_supabase(registos: list[dict]) -> list[dict]:
                 if not digitos:
                     novo_reg[chave] = None
                 else:
-                    # Envia int para colunas numéricas do Postgres quando couber em int64
                     try:
                         novo_reg[chave] = int(digitos)
                     except ValueError:
@@ -148,9 +155,9 @@ def sanitizar_registos_supabase(registos: list[dict]) -> list[dict]:
     return limpos
 
 
-# Função para carregar o ficheiro Clientes
+# Lê o CSV do GitHub apenas para preparação e envio ao Supabase
 @st.cache_data
-def load_clientes(url):
+def load_clientes_csv_github(url):
     df_temp = None
     for sep in [",", ";"]:
         try:
@@ -176,34 +183,69 @@ def load_clientes(url):
             on_bad_lines="skip",
         )
 
-    # Verifica colunas obrigatórias antes de ocultar/alterar colunas
     colunas_em_falta = verificar_colunas_obrigatorias(df_temp, COLUNAS_OBRIGATORIAS_CLIENTES)
 
     for col in df_temp.columns:
         df_temp[col] = df_temp[col].fillna("").astype(str).str.replace("nan", "", case=False)
 
-    # Limpar colunas de cliente e telefone para considerar somente números
     for col in df_temp.columns:
         col_lower = col.strip().lower()
         if any(alvo in col_lower for alvo in ["cliente", "telefone", "telemóvel", "telemovel"]):
             df_temp[col] = df_temp[col].apply(limpar_codigo_cliente)
 
-    # Limpar código postal mantendo apenas números
     for col in df_temp.columns:
         col_norm = normalizar_nome_coluna(col)
         if "cod.postal" in col_norm or "cod postal" in col_norm or "codigo postal" in col_norm:
             df_temp[col] = df_temp[col].apply(limpar_codigo_postal)
 
-    # Filtrar inactivo = "não" e ocultar a coluna
-    col_inactivo = next((c for c in df_temp.columns if c.strip().lower() in ["inactivo", "inativo"]), None)
-    if col_inactivo:
-        df_temp[col_inactivo] = df_temp[col_inactivo].astype(str).str.strip().str.lower()
-        mapa_inactivo = {"0": "não", "1": "sim", "0.0": "não", "1.0": "sim", "nao": "não"}
-        df_temp[col_inactivo] = df_temp[col_inactivo].replace(mapa_inactivo)
-        df_temp = df_temp[df_temp[col_inactivo] == "não"].copy()
-        df_temp = df_temp.drop(columns=[col_inactivo])
-
     return df_temp, colunas_em_falta
+
+
+# Lê a tabela `clientes` do Supabase para processamento principal na aplicação
+def carregar_clientes_supabase(sb: Client, page_size: int = 1000) -> pd.DataFrame:
+    todos_registos = []
+    inicio = 0
+
+    while True:
+        resposta = (
+            sb.table("clientes")
+            .select("*")
+            .range(inicio, inicio + page_size - 1)
+            .execute()
+        )
+        linhas = resposta.data or []
+        if not linhas:
+            break
+
+        todos_registos.extend(linhas)
+        if len(linhas) < page_size:
+            break
+        inicio += page_size
+
+    if not todos_registos:
+        return pd.DataFrame(columns=["numero", "nome", "morada", "localidade", "telefone", "telemovel", "vendedor", "cod_postal"])
+
+    df_sb = pd.DataFrame(todos_registos)
+
+    if "numero" in df_sb.columns:
+        df_sb["numero"] = df_sb["numero"].apply(limpar_codigo_cliente)
+
+    for col in ["telefone", "telemovel"]:
+        if col in df_sb.columns:
+            df_sb[col] = df_sb[col].apply(lambda v: "" if v is None or pd.isna(v) else limpar_codigo_cliente(v))
+
+    if "cod_postal" in df_sb.columns:
+        df_sb["cod_postal"] = df_sb["cod_postal"].apply(lambda v: "" if v is None or pd.isna(v) else limpar_codigo_postal(v))
+
+    # Oculta a coluna `inactivo` na visualização/processamento
+    if "inactivo" in df_sb.columns:
+        df_sb = df_sb.drop(columns=["inactivo"])
+
+    for col in df_sb.columns:
+        if col not in ["numero"]:
+            df_sb[col] = df_sb[col].fillna("").astype(str).str.replace("nan", "", case=False)
+
+    return df_sb
 
 
 # Função para carregar o ficheiro SAGE
@@ -234,7 +276,6 @@ def load_sage(url):
             on_bad_lines="skip",
         )
 
-    # Limpar a coluna de cliente do SAGE (procurando especificamente por 'número' e 'cliente')
     for col in df_temp.columns:
         col_lower = col.strip().lower()
         if "cliente" in col_lower or "número" in col_lower or "numero" in col_lower:
@@ -272,6 +313,9 @@ def preparar_df_clientes_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
     if "cod_postal" in df_prep.columns:
         df_prep["cod_postal"] = df_prep["cod_postal"].apply(limpar_codigo_postal)
 
+    # Garante `inactivo` presente e nulo para envio ao Supabase
+    df_prep["inactivo"] = None
+
     return df_prep
 
 
@@ -302,87 +346,52 @@ def obter_numeros_existentes_supabase(sb: Client, page_size: int = 1000) -> set[
     return existentes
 
 
-def enviar_clientes_supabase(sb: Client, df_dados: pd.DataFrame, batch_size: int = 500) -> dict:
-    df_prep = preparar_df_clientes_supabase(df_dados)
+def sincronizar_clientes_csv_para_supabase(sb: Client, df_csv_clientes: pd.DataFrame, batch_size: int = 500) -> dict:
+    df_prep = preparar_df_clientes_supabase(df_csv_clientes)
     if df_prep.empty:
         return {
             "avaliados": 0,
             "inseridos": 0,
-            "ignorados": 0,
-            "motivo_vazio": "Nenhum registo válido com 'numero' encontrado após o mapeamento e filtros.",
+            "atualizados": 0,
         }
 
     if "numero" not in df_prep.columns:
-        raise ValueError("A coluna mapeada 'numero' não foi encontrada para verificar duplicados.")
+        raise ValueError("A coluna mapeada 'numero' não foi encontrada para identificar o cliente.")
 
     numeros_existentes = obter_numeros_existentes_supabase(sb)
-    total_avaliados = len(df_prep)
+    registos = sanitizar_registos_supabase(df_prep.to_dict(orient="records"))
 
-    df_novos = df_prep[~df_prep["numero"].isin(numeros_existentes)].copy()
-    ignorados = total_avaliados - len(df_novos)
-
-    if df_novos.empty:
-        return {
-            "avaliados": total_avaliados,
-            "inseridos": 0,
-            "ignorados": ignorados,
-            "motivo_vazio": "Todos os registos avaliados já existem na tabela 'clientes' pelo campo 'numero'.",
-        }
-
-    registos = sanitizar_registos_supabase(df_novos.to_dict(orient="records"))
     if not registos:
         return {
-            "avaliados": total_avaliados,
+            "avaliados": 0,
             "inseridos": 0,
-            "ignorados": ignorados,
-            "motivo_vazio": "Nenhum registo restou após sanitização de campos numéricos vazios.",
+            "atualizados": 0,
         }
 
-    total_inseridos = 0
+    inseridos = sum(1 for r in registos if str(r["numero"]) not in numeros_existentes)
+    atualizados = len(registos) - inseridos
+
     for i in range(0, len(registos), batch_size):
         lote = registos[i : i + batch_size]
-        sb.table("clientes").insert(lote).execute()
-        total_inseridos += len(lote)
+        sb.table("clientes").upsert(lote, on_conflict="numero").execute()
 
     return {
-        "avaliados": total_avaliados,
-        "inseridos": total_inseridos,
-        "ignorados": ignorados,
-        "motivo_vazio": "",
+        "avaliados": len(registos),
+        "inseridos": inseridos,
+        "atualizados": atualizados,
     }
 
 
 supabase = init_supabase()
 
-with st.expander("🧪 Teste de leitura — Supabase (`clientes`)", expanded=False):
-    try:
-        resposta = supabase.table("clientes").select("*").limit(5).execute()
-        dados_supabase = resposta.data or []
-
-        if dados_supabase:
-            st.success(f"Leitura OK! Recebidos {len(dados_supabase)} registo(s) de exemplo.")
-            st.dataframe(pd.DataFrame(dados_supabase), use_container_width=True)
-        else:
-            st.info(
-                "Conexão OK, mas a tabela `clientes` devolveu 0 registos. "
-                "Verifique se há dados inseridos ou se o RLS permite `SELECT` para esta chave."
-            )
-    except Exception as erro_sb:
-        st.error(f"Falha ao ler a tabela `clientes` no Supabase: {erro_sb}")
-
 try:
-    df_clientes, colunas_cli_em_falta = load_clientes(URL_CLIENTES)
+    # 1. Processamento principal a partir da tabela `clientes` no Supabase
+    df_clientes = carregar_clientes_supabase(supabase)
     df_sage = load_sage(URL_SAGE)
-
-    if colunas_cli_em_falta:
-        st.warning(
-            "Atenção: não foram encontradas as seguintes colunas no CSV de Clientes: "
-            + ", ".join(f"`{c}`" for c in colunas_cli_em_falta)
-        )
 
     col_zona_cli = next((c for c in df_clientes.columns if "descrição" in c.strip().lower() and "zona" in c.strip().lower()), None)
     if not col_zona_cli:
-        col_zona_cli = next((c for c in df_clientes.columns if "zona" in c.strip().lower() or "descrição" in c.strip().lower()), None)
+        col_zona_cli = next((c for c in df_clientes.columns if "zona" in c.strip().lower() or "localidade" in c.strip().lower()), None)
 
     col_doc_sage = next((c for c in df_sage.columns if c.strip().lower() in ["doc", "documento", "doc."]), None)
     col_vend_sage = next((c for c in df_sage.columns if "vendedor" in c.strip().lower()), None)
@@ -412,7 +421,7 @@ try:
     zonas_cli_selecionadas = []
     if col_zona_cli:
         zonas_cli_unicas = sorted(df_clientes[col_zona_cli].dropna().astype(str).unique())
-        zonas_cli_selecionadas = st.sidebar.multiselect("🌍 Descrição [Zonas Geográficas] (Clientes)", options=zonas_cli_unicas, default=zonas_cli_unicas)
+        zonas_cli_selecionadas = st.sidebar.multiselect("🌍 Zona / Localidade (Clientes Supabase)", options=zonas_cli_unicas, default=zonas_cli_unicas)
 
     st.sidebar.header("📊 Quantidade de Clientes")
     qtd_com_mov = st.sidebar.number_input("Com Movimentação", min_value=0, value=3, step=1)
@@ -448,19 +457,21 @@ try:
             & (df_sage_filt[col_data_sage] <= pd.to_datetime(data_fim))
         ]
 
-    # --- APLICAÇÃO DOS FILTROS EM CLIENTES ---
+    # --- APLICAÇÃO DOS FILTROS EM CLIENTES (TABELA SUPABASE) ---
     df_clientes_filt = df_clientes.copy()
     if col_zona_cli and zonas_cli_selecionadas:
         df_clientes_filt = df_clientes_filt[df_clientes_filt[col_zona_cli].astype(str).isin(zonas_cli_selecionadas)]
 
     # --- CRUZAÇÃO E DATAFRAME FINAL ---
     col_valor_sage = next((c for c in df_sage_filt.columns if "valor" in c.strip().lower()), None)
-
-    # Identificar exatamente a coluna de cliente do SAGE (procurando por "número" ou "cliente")
-    col_cliente_sage = next((c for c in df_sage_filt.columns if "número" in c.strip().lower() or "numero" in c.strip().lower() or c.strip().lower() == "cliente"), None)
-
-    # Identificar a coluna de cliente no df de clientes
-    col_cliente_clientes = next((c for c in df_clientes_filt.columns if "cliente" in c.strip().lower() or "número" in c.strip().lower() or "numero" in c.strip().lower()), None)
+    col_cliente_sage = next(
+        (c for c in df_sage_filt.columns if "número" in c.strip().lower() or "numero" in c.strip().lower() or c.strip().lower() == "cliente"),
+        None,
+    )
+    col_cliente_clientes = next(
+        (c for c in df_clientes_filt.columns if c.strip().lower() in ["numero", "número", "cliente"]),
+        None,
+    )
 
     df_clientes_vendas = df_clientes_filt.copy()
     if col_valor_sage and col_cliente_sage and col_cliente_clientes:
@@ -472,14 +483,12 @@ try:
         )
         df_sage_filt[col_valor_sage] = pd.to_numeric(df_sage_filt[col_valor_sage], errors="coerce").fillna(0)
 
-        # Agrega a soma do Valor por Número [Clientes] do SAGE
         df_agregado = df_sage_filt.groupby(col_cliente_sage, as_index=False)[col_valor_sage].sum()
         df_agregado.rename(columns={col_valor_sage: "Venda no Periodo"}, inplace=True)
 
         df_clientes_vendas[col_cliente_clientes] = df_clientes_vendas[col_cliente_clientes].astype(str).str.strip()
         df_agregado[col_cliente_sage] = df_agregado[col_cliente_sage].astype(str).str.strip()
 
-        # Faz o merge usando a coluna correspondente
         df_clientes_vendas = pd.merge(
             df_clientes_vendas,
             df_agregado,
@@ -499,36 +508,42 @@ try:
     else:
         df_clientes_vendas_final = df_clientes_vendas
 
-    # Seleção exata das colunas exigidas para exibição do SAGE
     colunas_desejadas = []
     for col in df_sage_filt.columns:
         c_low = col.strip().lower()
         if any(k in c_low for k in ["data", "doc.", "documento", "valor", "vendedor", "cliente", "número", "numero"]):
             colunas_desejadas.append(col)
 
-    if colunas_desejadas:
-        df_sage_exibicao = df_sage_filt[colunas_desejadas]
-    else:
-        df_sage_exibicao = df_sage_filt
+    df_sage_exibicao = df_sage_filt[colunas_desejadas] if colunas_desejadas else df_sage_filt
 
     # --- EXIBIÇÃO NA INTERFACE ---
-    st.subheader("📁 Ficheiro: Clientes com Venda no Período (Ativos / Inativo Oculto)")
-    st.success(f"Clientes processados e filtrados com sucesso! ({len(df_clientes_vendas_final)} registos exibidos)")
+    st.subheader("📁 Clientes com Venda no Período (Fonte: Tabela `clientes` no Supabase)")
+    st.success(f"Clientes carregados do Supabase e cruzados com sucesso! ({len(df_clientes_vendas_final)} registos exibidos)")
     st.dataframe(df_clientes_vendas_final, use_container_width=True)
 
-    st.subheader("☁️ Gravar Novos Clientes no Supabase (`numero` único)")
-    df_preview_sb = preparar_df_clientes_supabase(df_clientes_filt)
+    st.markdown("---")
+
+    st.subheader("☁️ Subir / Sincronizar CSV do GitHub para o Supabase (`numero` único)")
+    df_csv_github, colunas_cli_em_falta = load_clientes_csv_github(URL_CLIENTES)
+    if colunas_cli_em_falta:
+        st.warning(
+            "Atenção: não foram encontradas as seguintes colunas no CSV de Clientes: "
+            + ", ".join(f"`{c}`" for c in colunas_cli_em_falta)
+        )
+
+    df_preview_sb = preparar_df_clientes_supabase(df_csv_github)
     st.caption(
-        f"Avalia {len(df_preview_sb)} registo(s) único(s) por `numero` (código postal apenas numérico) "
-        "e insere apenas os que ainda não existem na tabela `clientes` ao clicar no botão."
+        f"Fonte GitHub (`clientes.csv`): {len(df_preview_sb)} registo(s) único(s) por `numero`. "
+        "Novos `numero` são inseridos; `numero` já existentes atualizam os restantes campos; `inactivo` vai sempre como `NULL`."
     )
     if not df_preview_sb.empty:
         st.dataframe(df_preview_sb.head(5), use_container_width=True)
 
-    if st.button("🚀 Executar adição de novos clientes no Supabase", type="primary"):
+    if st.button("🚀 Subir / Atualizar clientes do CSV para o Supabase", type="primary"):
         try:
-            res = enviar_clientes_supabase(supabase, df_clientes_filt)
+            res = sincronizar_clientes_csv_para_supabase(supabase, df_csv_github)
             st.session_state["resultado_supabase"] = {"ok": True, "dados": res}
+            st.rerun()
         except Exception as erro_envio:
             st.session_state["resultado_supabase"] = {"ok": False, "erro": str(erro_envio)}
 
@@ -536,18 +551,12 @@ try:
         estado = st.session_state["resultado_supabase"]
         if estado["ok"]:
             dados_res = estado["dados"]
-            if dados_res["inseridos"] > 0:
-                st.success(
-                    f"Operação concluída! {dados_res['inseridos']} novo(s) registo(s) adicionado(s), "
-                    f"{dados_res['ignorados']} ignorado(s) por já existirem (de {dados_res['avaliados']} avaliados)."
-                )
-            else:
-                st.warning(
-                    f"0 registos adicionados ({dados_res['ignorados']} ignorados de {dados_res['avaliados']} avaliados). "
-                    f"{dados_res['motivo_vazio']}"
-                )
+            st.success(
+                f"Sincronização concluída! {dados_res['inseridos']} novo(s) adicionado(s) e "
+                f"{dados_res['atualizados']} existente(s) atualizado(s) (de {dados_res['avaliados']} avaliados)."
+            )
         else:
-            st.error(f"Erro ao gravar na tabela `clientes` do Supabase: {estado['erro']}")
+            st.error(f"Erro ao sincronizar com a tabela `clientes` do Supabase: {estado['erro']}")
 
     st.markdown("---")
 
@@ -556,4 +565,4 @@ try:
     st.dataframe(df_sage_exibicao, use_container_width=True)
 
 except Exception as e:
-    st.error(f"Erro ao carregar ou processar os ficheiros CSV do GitHub: {e}")
+    st.error(f"Erro ao carregar ou processar os dados: {e}")

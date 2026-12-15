@@ -266,10 +266,15 @@ def obter_numeros_existentes_supabase(sb: Client, page_size: int = 1000) -> set:
     return existentes
 
 
-def enviar_clientes_supabase(sb: Client, df_dados: pd.DataFrame, batch_size: int = 500) -> tuple[int, int]:
+def enviar_clientes_supabase(sb: Client, df_dados: pd.DataFrame, batch_size: int = 500) -> dict:
     df_prep = preparar_df_clientes_supabase(df_dados)
     if df_prep.empty:
-        return 0, 0
+        return {
+            "avaliados": 0,
+            "inseridos": 0,
+            "ignorados": 0,
+            "motivo_vazio": "Nenhum registo válido com 'numero' encontrado após o mapeamento e filtros.",
+        }
 
     if "numero" not in df_prep.columns:
         raise ValueError("A coluna mapeada 'numero' não foi encontrada para verificar duplicados.")
@@ -281,7 +286,12 @@ def enviar_clientes_supabase(sb: Client, df_dados: pd.DataFrame, batch_size: int
     ignorados = total_avaliados - len(df_novos)
 
     if df_novos.empty:
-        return 0, ignorados
+        return {
+            "avaliados": total_avaliados,
+            "inseridos": 0,
+            "ignorados": ignorados,
+            "motivo_vazio": "Todos os registos avaliados já existem na tabela 'clientes' pelo campo 'numero'.",
+        }
 
     registos = df_novos.to_dict(orient="records")
     total_inseridos = 0
@@ -290,7 +300,12 @@ def enviar_clientes_supabase(sb: Client, df_dados: pd.DataFrame, batch_size: int
         sb.table("clientes").insert(lote).execute()
         total_inseridos += len(lote)
 
-    return total_inseridos, ignorados
+    return {
+        "avaliados": total_avaliados,
+        "inseridos": total_inseridos,
+        "ignorados": ignorados,
+        "motivo_vazio": "",
+    }
 
 
 supabase = init_supabase()
@@ -461,19 +476,34 @@ try:
     df_preview_sb = preparar_df_clientes_supabase(df_clientes_filt)
     st.caption(
         f"Avalia {len(df_preview_sb)} registo(s) único(s) por `numero` (código postal apenas numérico) "
-        "e insere apenas os que ainda não existem na tabela `clientes`."
+        "e insere apenas os que ainda não existem na tabela `clientes` ao clicar no botão."
     )
     if not df_preview_sb.empty:
         st.dataframe(df_preview_sb.head(5), use_container_width=True)
-    if st.button("⬆️ Enviar apenas novos clientes para o Supabase"):
+
+    if st.button("🚀 Executar adição de novos clientes no Supabase", type="primary"):
         try:
-            inseridos, ignorados = enviar_clientes_supabase(supabase, df_clientes_filt)
-            st.success(
-                f"Concluído! {inseridos} novo(s) registo(s) inserido(s) e "
-                f"{ignorados} ignorado(s) por já existirem (`numero` já cadastrado)."
-            )
+            res = enviar_clientes_supabase(supabase, df_clientes_filt)
+            st.session_state["resultado_supabase"] = {"ok": True, "dados": res}
         except Exception as erro_envio:
-            st.error(f"Erro ao gravar na tabela `clientes` do Supabase: {erro_envio}")
+            st.session_state["resultado_supabase"] = {"ok": False, "erro": str(erro_envio)}
+
+    if "resultado_supabase" in st.session_state:
+        estado = st.session_state["resultado_supabase"]
+        if estado["ok"]:
+            dados_res = estado["dados"]
+            if dados_res["inseridos"] > 0:
+                st.success(
+                    f"Operação concluída! {dados_res['inseridos']} novo(s) registo(s) adicionado(s), "
+                    f"{dados_res['ignorados']} ignorado(s) por já existirem (de {dados_res['avaliados']} avaliados)."
+                )
+            else:
+                st.warning(
+                    f"0 registos adicionados ({dados_res['ignorados']} ignorados de {dados_res['avaliados']} avaliados). "
+                    f"{dados_res['motivo_vazio']}"
+                )
+        else:
+            st.error(f"Erro ao gravar na tabela `clientes` do Supabase: {estado['erro']}")
 
     st.markdown("---")
 

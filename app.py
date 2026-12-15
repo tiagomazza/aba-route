@@ -8,8 +8,8 @@ from supabase import Client, create_client
 
 @st.cache_resource
 def init_supabase() -> Client:
-    url = st.secrets.get("SUPABASE_URL") or os.environ.get("SUPABASE_URL")
-    key = st.secrets.get("SUPABASE_KEY") or os.environ.get("SUPABASE_KEY")
+    url = st.secrets.get("SUPABASE_URL")
+    key = st.secrets.get("SUPABASE_KEY")
 
     if not url or not key:
         st.error(
@@ -32,6 +32,24 @@ st.set_page_config(
 st.title("ABA-Route")
 
 supabase = init_supabase()
+
+with st.expander("🧪 Teste de leitura — Supabase (`clientes`)", expanded=True):
+    try:
+        resposta = supabase.table("clientes").select("*").limit(5).execute()
+        dados_supabase = resposta.data or []
+
+        if dados_supabase:
+            st.success(f"Leitura OK! Recebidos {len(dados_supabase)} registo(s) de exemplo.")
+            st.dataframe(pd.DataFrame(dados_supabase), use_container_width=True)
+        else:
+            st.info(
+                "Conexão OK, mas a tabela `clientes` devolveu 0 registos. "
+                "Verifique se há dados inseridos ou se o RLS permite `SELECT` para esta chave."
+            )
+    except Exception as erro_sb:
+        st.error(f"Falha ao ler a tabela `clientes` no Supabase: {erro_sb}")
+
+
 # URLs diretos (Raw) dos ficheiros CSV no GitHub
 URL_CLIENTES = "https://raw.githubusercontent.com/tiagomazza/aba-route/main/clientes.csv"
 URL_SAGE = "https://raw.githubusercontent.com/tiagomazza/aba-sales/main/data/SAGE.csv"

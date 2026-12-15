@@ -53,6 +53,9 @@ MAPA_COLUNAS_CLIENTES_SUPABASE = {
     "Codigo Postal": "cod_postal",
 }
 
+# Colunas no Supabase que costumam ser numéricas (bigint/int) e não aceitam ""
+COLUNAS_NUMERICAS_SUPABASE = {"numero", "telefone", "telemovel", "cod_postal"}
+
 
 @st.cache_resource
 def init_supabase() -> Client:
@@ -110,6 +113,39 @@ def limpar_codigo_postal(val):
     if s.endswith(".0"):
         s = s[:-2]
     return re.sub(r"\D+", "", s)
+
+
+def sanitizar_registos_supabase(registos: list[dict]) -> list[dict]:
+    limpos = []
+    for reg in registos:
+        novo_reg = {}
+        for chave, valor in reg.items():
+            if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+                novo_reg[chave] = None
+                continue
+
+            texto = str(valor).strip()
+            if texto == "" or texto.lower() == "nan":
+                novo_reg[chave] = None
+                continue
+
+            if chave in COLUNAS_NUMERICAS_SUPABASE:
+                digitos = re.sub(r"\D+", "", texto)
+                if not digitos:
+                    novo_reg[chave] = None
+                else:
+                    # Envia int para colunas numéricas do Postgres quando couber em int64
+                    try:
+                        novo_reg[chave] = int(digitos)
+                    except ValueError:
+                        novo_reg[chave] = digitos
+            else:
+                novo_reg[chave] = texto
+
+        if novo_reg.get("numero") is not None:
+            limpos.append(novo_reg)
+
+    return limpos
 
 
 # Função para carregar o ficheiro Clientes
@@ -239,7 +275,7 @@ def preparar_df_clientes_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
     return df_prep
 
 
-def obter_numeros_existentes_supabase(sb: Client, page_size: int = 1000) -> set:
+def obter_numeros_existentes_supabase(sb: Client, page_size: int = 1000) -> set[str]:
     existentes = set()
     inicio = 0
 
@@ -293,7 +329,15 @@ def enviar_clientes_supabase(sb: Client, df_dados: pd.DataFrame, batch_size: int
             "motivo_vazio": "Todos os registos avaliados já existem na tabela 'clientes' pelo campo 'numero'.",
         }
 
-    registos = df_novos.to_dict(orient="records")
+    registos = sanitizar_registos_supabase(df_novos.to_dict(orient="records"))
+    if not registos:
+        return {
+            "avaliados": total_avaliados,
+            "inseridos": 0,
+            "ignorados": ignorados,
+            "motivo_vazio": "Nenhum registo restou após sanitização de campos numéricos vazios.",
+        }
+
     total_inseridos = 0
     for i in range(0, len(registos), batch_size):
         lote = registos[i : i + batch_size]

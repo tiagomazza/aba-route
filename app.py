@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import re
+import unicodedata
 from datetime import datetime, timedelta
 
 st.set_page_config(
@@ -16,6 +17,32 @@ st.title("ABA-Route")
 URL_CLIENTES = "https://raw.githubusercontent.com/tiagomazza/aba-route/main/clientes.csv"
 URL_SAGE = "https://raw.githubusercontent.com/tiagomazza/aba-sales/main/data/SAGE.csv"
 ENCODING = "latin-1"
+
+COLUNAS_OBRIGATORIAS_CLIENTES = [
+    "Cliente",
+    "Nome",
+    "Morada",
+    "Localidade",
+    "Telefone",
+    "Telemóvel",
+    "Vendedor",
+    "Inactivo",
+    "Cód.Postal",
+]
+
+def normalizar_nome_coluna(col):
+    s = str(col).strip().lower()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+def verificar_colunas_obrigatorias(df, colunas_obrigatorias):
+    colunas_existentes_norm = {normalizar_nome_coluna(c) for c in df.columns}
+    return [
+        col for col in colunas_obrigatorias
+        if normalizar_nome_coluna(col) not in colunas_existentes_norm
+    ]
 
 # Função auxiliar robusta para limpar e padronizar códigos de cliente
 def limpar_codigo_cliente(val):
@@ -60,6 +87,9 @@ def load_clientes(url):
             on_bad_lines="skip"
         )
 
+    # Verifica colunas obrigatórias antes de ocultar/alterar colunas
+    colunas_em_falta = verificar_colunas_obrigatorias(df_temp, COLUNAS_OBRIGATORIAS_CLIENTES)
+
     for col in df_temp.columns:
         df_temp[col] = df_temp[col].fillna("").astype(str).str.replace('nan', '', case=False)
 
@@ -78,7 +108,7 @@ def load_clientes(url):
         df_temp = df_temp[df_temp[col_inactivo] == 'não'].copy()
         df_temp = df_temp.drop(columns=[col_inactivo])
 
-    return df_temp
+    return df_temp, colunas_em_falta
 
 # Função para carregar o ficheiro SAGE
 @st.cache_data
@@ -117,8 +147,14 @@ def load_sage(url):
     return df_temp
 
 try:
-    df_clientes = load_clientes(URL_CLIENTES)
+    df_clientes, colunas_cli_em_falta = load_clientes(URL_CLIENTES)
     df_sage = load_sage(URL_SAGE)
+
+    if colunas_cli_em_falta:
+        st.warning(
+            "Atenção: não foram encontradas as seguintes colunas no CSV de Clientes: "
+            + ", ".join(f"`{c}`" for c in colunas_cli_em_falta)
+        )
 
     col_zona_cli = next((c for c in df_clientes.columns if 'descrição' in c.strip().lower() and 'zona' in c.strip().lower()), None)
     if not col_zona_cli:

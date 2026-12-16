@@ -64,26 +64,33 @@ MAPA_COLUNAS_VENDAS_SUPABASE = {
     "Doc.": "doc",
     "Doc": "doc",
     "Documento": "doc",
+    "Número": "numero_doc",
+    "Numero": "numero_doc",
+    "Nº": "numero_doc",
+    "N.º": "numero_doc",
+    "N.o": "numero_doc",
+    "Num. Doc": "numero_doc",
     "Artigo": "artigo",
     "Quant": "quantidade",
     "Quantidade": "quantidade",
     "Valor": "valor",
     "Desconto": "desconto",
+    "Descontos": "desconto",
     "Família": "familia",
     "Familia": "familia",
     "Nome": "nome",
     "Vendedor": "vendedor",
     "Cliente": "numero_cliente",
-    "Número": "numero_cliente",
-    "Numero": "numero_cliente",
     "Vias": "cancelado",
 }
 
 COLUNAS_INT_VENDAS = {"artigo", "quantidade", "numero_cliente"}
 COLUNAS_FLOAT_VENDAS = {"valor"}
 COLUNAS_VENDAS_SUPA = [
+    "cod_unico",
     "data",
     "doc",
+    "numero_doc",
     "artigo",
     "quantidade",
     "valor",
@@ -156,6 +163,37 @@ def limpar_codigo_postal(val) -> str:
     if s.endswith(".0"):
         s = s[:-2]
     return re.sub(r"\D+", "", s)
+
+
+def limpar_desconto(val):
+    if val is None or pd.isna(val):
+        return None
+    s = str(val).replace("=", "").replace('"', "").strip()
+    if s == "" or s.lower() == "nan":
+        return None
+    return s
+
+
+def limpar_numero_doc(val):
+    if val is None or pd.isna(val):
+        return None
+    s = str(val).replace("=", "").replace('"', "").strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    if s == "" or s.lower() == "nan":
+        return None
+    return s
+
+
+def construir_cod_unico(doc_val, num_doc_val):
+    d = "" if doc_val is None or pd.isna(doc_val) else str(doc_val).strip()
+    n = "" if num_doc_val is None or pd.isna(num_doc_val) else str(num_doc_val).strip()
+    if d.lower() == "nan":
+        d = ""
+    if n.lower() == "nan":
+        n = ""
+    combinado = f"{d}_{n}".strip("_")
+    return combinado if combinado else None
 
 
 def parse_inteiro_seguro(val):
@@ -445,6 +483,7 @@ def preparar_df_vendas_supabase(df_dados: pd.DataFrame, logs: list[str]) -> tupl
         "mapeadas": {},
         "nao_mapeadas": [],
         "colunas_faltando_no_csv": [],
+        "duplicados_cod_unico_removidos": 0,
     }
 
     if df_dados is None or df_dados.empty:
@@ -478,16 +517,21 @@ def preparar_df_vendas_supabase(df_dados: pd.DataFrame, logs: list[str]) -> tupl
     for col in COLUNAS_VENDAS_SUPA:
         if col not in df_prep.columns:
             df_prep[col] = None
-            info_map["colunas_faltando_no_csv"].append(col)
+            if col != "cod_unico":
+                info_map["colunas_faltando_no_csv"].append(col)
 
     df_prep["data"] = df_prep["data"].apply(parse_data_iso)
 
-    for col_txt in ["doc", "desconto", "familia", "nome", "vendedor"]:
+    for col_txt in ["doc", "familia", "nome", "vendedor"]:
         df_prep[col_txt] = df_prep[col_txt].apply(
             lambda v: None
-            if v is None or pd.isna(v) or str(v).strip() == "" or str(v).strip().lower() == "nan"
-            else str(v).strip()
+            if v is None or pd.isna(v) or str(v).replace("=", "").replace('"', "").strip() == ""
+            or str(v).replace("=", "").replace('"', "").strip().lower() == "nan"
+            else str(v).replace("=", "").replace('"', "").strip()
         )
+
+    df_prep["numero_doc"] = df_prep["numero_doc"].apply(limpar_numero_doc)
+    df_prep["desconto"] = df_prep["desconto"].apply(limpar_desconto)
 
     for col_int in COLUNAS_INT_VENDAS:
         df_prep[col_int] = df_prep[col_int].apply(parse_inteiro_seguro)
@@ -497,7 +541,20 @@ def preparar_df_vendas_supabase(df_dados: pd.DataFrame, logs: list[str]) -> tupl
 
     df_prep["cancelado"] = df_prep["cancelado"].apply(parse_cancelado_vias).astype(bool)
 
+    df_prep["cod_unico"] = [
+        construir_cod_unico(d, n) for d, n in zip(df_prep["doc"], df_prep["numero_doc"])
+    ]
+
+    antes_dedup = len(df_prep)
+    df_prep = df_prep[df_prep["cod_unico"].notna() & (df_prep["cod_unico"] != "")].copy()
+    df_prep = df_prep.drop_duplicates(subset=["cod_unico"], keep="last").copy()
+    info_map["duplicados_cod_unico_removidos"] = max(0, antes_dedup - len(df_prep))
+
     registrar_log(logs, f"Colunas mapeadas: {info_map['mapeadas']}")
+    registrar_log(
+        logs,
+        f"`cod_unico` gerado a partir de `doc` + `numero_doc`; duplicados removidos no lote: {info_map['duplicados_cod_unico_removidos']}",
+    )
     if info_map["nao_mapeadas"]:
         registrar_log(logs, f"Colunas do CSV não mapeadas: {info_map['nao_mapeadas']}")
     if info_map["colunas_faltando_no_csv"]:
@@ -519,68 +576,81 @@ def sanitizar_registos_vendas(df_prep: pd.DataFrame) -> list[dict]:
                 limpo[k] = parse_inteiro_seguro(v)
             elif k in COLUNAS_FLOAT_VENDAS:
                 limpo[k] = parse_float_seguro(v)
+            elif k == "desconto":
+                limpo[k] = limpar_desconto(v)
+            elif k == "numero_doc":
+                limpo[k] = limpar_numero_doc(v)
             else:
-                txt = str(v).strip()
+                txt = str(v).replace("=", "").replace('"', "").strip()
                 limpo[k] = None if txt == "" or txt.lower() == "nan" else txt
-        registos.append(limpo)
+        if limpo.get("cod_unico"):
+            registos.append(limpo)
     return registos
 
 
 def atualizar_vendas_supabase_do_sage(sb: Client, url_sage: str, batch_size: int = 500) -> dict:
     logs: list[str] = []
-    registrar_log(logs, "Atualização manual do SAGE iniciada pelo utilizador.")
+    registrar_log(logs, "Atualização incremental/upsert do SAGE (`cod_unico` como chave) iniciada.")
 
     df_csv_sage, diag = baixar_e_ler_sage_csv(url_sage, logs)
     df_prep, info_map = preparar_df_vendas_supabase(df_csv_sage, logs)
     registos = sanitizar_registos_vendas(df_prep)
-    registrar_log(logs, f"Registos sanitizados prontos para inserção: {len(registos)}")
+    registrar_log(logs, f"Registos únicos (`cod_unico`) prontos para upsert: {len(registos)}")
 
     if not registos:
-        registrar_log(logs, "ERRO: Nenhum registo válido encontrado para inserir em `vendas`.")
-        raise ValueError("Nenhum registo válido encontrado em SAGE.csv após o mapeamento.")
+        registrar_log(logs, "ERRO: Nenhum registo válido com `cod_unico` encontrado para enviar em `vendas`.")
+        raise ValueError("Nenhum registo válido com `cod_unico` encontrado em SAGE.csv.")
 
-    deletado = False
-    filtros_delete = [
-        ("id.not.is.null", lambda q: q.not_.is_("id", "null")),
-        ("cancelado.in.[True,False]", lambda q: q.in_("cancelado", [True, False])),
-        ("valor.gte.-999999999", lambda q: q.gte("valor", -999999999)),
-    ]
-
-    for nome_filtro, fn_filtro in filtros_delete:
-        try:
-            resp_del = fn_filtro(sb.table("vendas").delete()).execute()
-            registrar_log(
-                logs,
-                f"DELETE executado em `vendas` com filtro `{nome_filtro}` (linhas na resposta: {len(resp_del.data or [])}).",
-            )
-            deletado = True
+    # Consulta `cod_unico` já existentes para contabilizar novos vs. atualizados
+    existentes_cod_unico = set()
+    inicio = 0
+    page_size = 1000
+    while True:
+        resp_ex = (
+            sb.table("vendas")
+            .select("cod_unico")
+            .range(inicio, inicio + page_size - 1)
+            .execute()
+        )
+        linhas_ex = resp_ex.data or []
+        if not linhas_ex:
             break
-        except Exception as err_del:
-            registrar_log(logs, f"Falha no DELETE com filtro `{nome_filtro}`: {err_del}")
+        for r_ex in linhas_ex:
+            c_ex = r_ex.get("cod_unico")
+            if c_ex:
+                existentes_cod_unico.add(str(c_ex).strip())
+        if len(linhas_ex) < page_size:
+            break
+        inicio += page_size
 
-    if not deletado:
-        raise RuntimeError("Não foi possível limpar a tabela `vendas` antes de reenviar os dados.")
+    novos_qtd = sum(1 for r in registos if str(r["cod_unico"]).strip() not in existentes_cod_unico)
+    atualizados_qtd = len(registos) - novos_qtd
 
-    inseridos = 0
+    processados = 0
     total_lotes = (len(registos) + batch_size - 1) // batch_size
 
     for idx_lote, i in enumerate(range(0, len(registos), batch_size), start=1):
         lote = registos[i : i + batch_size]
         try:
-            resp_ins = sb.table("vendas").insert(lote).execute()
-            qtd_ret = len(resp_ins.data or lote)
-            inseridos += qtd_ret
-            registrar_log(logs, f"Lote {idx_lote}/{total_lotes}: {len(lote)} enviados, {qtd_ret} inseridos.")
-        except Exception as err_ins:
-            registrar_log(logs, f"ERRO no lote {idx_lote}/{total_lotes}: {err_ins}")
+            resp_ups = sb.table("vendas").upsert(lote, on_conflict="cod_unico").execute()
+            qtd_ret = len(resp_ups.data or lote)
+            processados += qtd_ret
+            registrar_log(logs, f"Lote {idx_lote}/{total_lotes}: {len(lote)} enviados, {qtd_ret} processados via upsert (`cod_unico`).")
+        except Exception as err_ups:
+            registrar_log(logs, f"ERRO no lote {idx_lote}/{total_lotes}: {err_ups}")
             registrar_log(logs, f"1.º registo do lote com erro: {lote[0] if lote else 'vazio'}")
             registrar_log(logs, traceback.format_exc())
-            raise RuntimeError(f"Erro ao inserir lote {idx_lote}/{total_lotes} em `vendas`: {err_ins}")
+            raise RuntimeError(f"Erro no upsert do lote {idx_lote}/{total_lotes} em `vendas`: {err_ups}")
 
-    registrar_log(logs, f"Atualização concluída: {inseridos} registo(s) gravado(s) em `vendas`.")
+    registrar_log(
+        logs,
+        f"Concluído: {novos_qtd} novo(s), {atualizados_qtd} atualizado(s) (total: {len(registos)} registos únicos por `cod_unico`).",
+    )
     return {
         "avaliados": len(registos),
-        "inseridos": inseridos,
+        "novos": novos_qtd,
+        "atualizados": atualizados_qtd,
+        "inseridos": processados,
         "logs": logs,
         "diag": diag,
         "info_map": info_map,
@@ -734,14 +804,10 @@ if erro_leitura_vendas:
 
 
 # ==============================================================================
-# 2. FILTROS E CRUZAMENTO DE DADOS (EM MEMÓRIA)
+# 2. FILTROS E CRUZAMENTO DE DADOS
 # ==============================================================================
-qtd_clientes_carregados = len(df_clientes)
-qtd_vendas_carregadas = len(df_vendas)
-qtd_clientes_filtrados = 0
-qtd_vendas_filtradas = 0
-qtd_com_mov_exibidos = 0
-qtd_sem_mov_exibidos = 0
+df_clientes_vendas_final = pd.DataFrame()
+df_vendas_exibicao = pd.DataFrame()
 
 try:
     col_zona_cli = next(
@@ -844,9 +910,6 @@ try:
     if col_zona_cli and zonas_cli_selecionadas and not df_clientes_filt.empty:
         df_clientes_filt = df_clientes_filt[df_clientes_filt[col_zona_cli].astype(str).isin(zonas_cli_selecionadas)]
 
-    qtd_clientes_filtrados = len(df_clientes_filt)
-    qtd_vendas_filtradas = len(df_vendas_filt)
-
     col_cliente_clientes = next(
         (c for c in df_clientes_filt.columns if c.strip().lower() in ["numero", "número", "cliente"]),
         None,
@@ -881,8 +944,13 @@ try:
 
         df_com_mov = df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] > 0].head(qtd_com_mov)
         df_sem_mov = df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] == 0].head(qtd_sem_mov)
-        qtd_com_mov_exibidos = len(df_com_mov)
-        qtd_sem_mov_exibidos = len(df_sem_mov)
+
+        df_clientes_vendas_final = pd.concat([df_com_mov, df_sem_mov]).reset_index(drop=True)
+    else:
+        df_clientes_vendas_final = df_clientes_vendas
+
+    colunas_desejadas = [c for c in COLUNAS_VENDAS_SUPA if c in df_vendas_filt.columns]
+    df_vendas_exibicao = df_vendas_filt[colunas_desejadas] if colunas_desejadas else df_vendas_filt
 
 except Exception as e_filtros:
     st.error(f"Erro ao aplicar filtros ou cruzamento: {e_filtros}")
@@ -891,26 +959,17 @@ except Exception as e_filtros:
 
 
 # ==============================================================================
-# 3. QUANTIDADES CARREGADAS E CALCULADAS (SEM EXIBIR DADOS)
+# 3. EXIBIÇÃO PRINCIPAL (DADOS DO SUPABASE)
 # ==============================================================================
-st.subheader("📊 Quantidades Carregadas do Supabase")
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Clientes carregados (`clientes`)", qtd_clientes_carregados)
-c2.metric("Vendas carregadas (`vendas`)", qtd_vendas_carregadas)
-c3.metric("Clientes após filtro", qtd_clientes_filtrados)
-c4.metric("Vendas após filtro", qtd_vendas_filtradas)
-
-st.caption(
-    f"Seleção atual: {qtd_com_mov_exibidos} cliente(s) com movimentação e "
-    f"{qtd_sem_mov_exibidos} cliente(s) sem movimentação."
-)
+st.subheader("📁 Clientes com Venda no Período (Fontes: Tabelas `clientes` e `vendas` no Supabase)")
+st.dataframe(df_clientes_vendas_final, use_container_width=True)
 
 st.markdown("---")
 
 # ==============================================================================
 # 4. SINCRONIZAÇÃO DE CLIENTES (CSV -> SUPABASE `clientes`)
 # ==============================================================================
-st.subheader("☁️ Sincronizar CSV de Clientes do GitHub para o Supabase")
+st.subheader("☁️ Subir / Sincronizar CSV de Clientes do GitHub para o Supabase (`numero` único)")
 try:
     df_csv_github, colunas_cli_em_falta = load_clientes_csv_github(URL_CLIENTES)
     if colunas_cli_em_falta:
@@ -920,10 +979,9 @@ try:
         )
 
     df_preview_sb = preparar_df_clientes_supabase(df_csv_github)
-    st.info(
-        f"Registos únicos prontos no `clientes.csv`: **{len(df_preview_sb)}** "
-        "(`inactivo` enviado sempre como `NULL`)."
-    )
+    st.caption(f"Fonte GitHub (`clientes.csv`): {len(df_preview_sb)} registo(s) único(s) por `numero`.")
+    if not df_preview_sb.empty:
+        st.dataframe(df_preview_sb.head(5), use_container_width=True)
 
     if st.button("🚀 Subir / Atualizar clientes do CSV para o Supabase", type="primary", key="btn_sync_clientes"):
         res_cli = sincronizar_clientes_csv_para_supabase(supabase, df_csv_github)
@@ -950,10 +1008,11 @@ st.markdown("---")
 # ==============================================================================
 # 5. ATUALIZAÇÃO MANUAL DO SAGE -> SUPABASE `vendas` (SÓ RODA NO CLIQUE)
 # ==============================================================================
-st.subheader("☁️ Atualizar Dados do SAGE na Tabela `vendas` no Supabase (Apagar e Reenviar)")
+st.subheader("☁️ Atualizar Dados do SAGE na Tabela `vendas` no Supabase (`cod_unico` único)")
 st.caption(
-    "A importação do `SAGE.csv` só é executada quando clicar no botão abaixo. "
-    "`Vias == -1` define `cancelado = True`; qualquer outro valor define `cancelado = False`."
+    "A importação do `SAGE.csv` só é executada ao clicar no botão. "
+    "`cod_unico` concatena `doc` + `numero_doc`, remove `=` e `\"` em `desconto`, "
+    "`Vias == -1` define `cancelado = True`, e novos/existentes são atualizados sem duplicar."
 )
 
 clicou_atualizar_sage = st.button(
@@ -964,7 +1023,7 @@ clicou_atualizar_sage = st.button(
 
 if clicou_atualizar_sage:
     try:
-        with st.spinner("A apagar `vendas` e reenviar dados do SAGE..."):
+        with st.spinner("A sincronizar dados do SAGE por `cod_unico`..."):
             res_sage = atualizar_vendas_supabase_do_sage(supabase, URL_SAGE)
         st.session_state["resultado_sage_manual"] = {"ok": True, "dados": res_sage}
         st.rerun()
@@ -980,8 +1039,8 @@ if "resultado_sage_manual" in st.session_state:
     if estado_s["ok"]:
         d_s = estado_s["dados"]
         st.success(
-            f"SAGE atualizado com sucesso! {d_s['inseridos']} linha(s) inserida(s) em `vendas` "
-            f"(de {d_s['avaliados']} avaliada(s))."
+            f"SAGE atualizado com sucesso! {d_s['novos']} novo(s), {d_s['atualizados']} atualizado(s) "
+            f"(de {d_s['avaliados']} registo(s) único(s) por `cod_unico`)."
         )
         with st.expander("📋 Log da última atualização do SAGE"):
             st.code("\n".join(d_s.get("logs", [])), language="text")
@@ -993,3 +1052,11 @@ if "resultado_sage_manual" in st.session_state:
 if erro_leitura_vendas:
     with st.expander("📋 Erro de leitura na tabela `vendas`"):
         st.code(erro_leitura_vendas, language="text")
+
+st.markdown("---")
+
+# ==============================================================================
+# 6. TABELA VENDAS FINAL (DO SUPABASE)
+# ==============================================================================
+st.subheader("📁 Vendas (Fonte: Tabela `vendas` no Supabase - Filtrado)")
+st.dataframe(df_vendas_exibicao, use_container_width=True)

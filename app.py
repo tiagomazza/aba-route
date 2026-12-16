@@ -57,6 +57,16 @@ MAPA_COLUNAS_CLIENTES_SUPABASE = {
 }
 
 COLUNAS_NUMERICAS_SUPABASE = {"numero", "telefone", "telemovel", "cod_postal"}
+COLUNAS_CLIENTES_SUPA = [
+    "numero",
+    "nome",
+    "morada",
+    "localidade",
+    "telefone",
+    "telemovel",
+    "vendedor",
+    "cod_postal",
+]
 
 # Mapeamento das colunas do CSV SAGE para a tabela `vendas` no Supabase
 MAPA_COLUNAS_VENDAS_SUPABASE = {
@@ -223,7 +233,7 @@ def parse_data_iso(val):
     if val is None or pd.isna(val):
         return None
     s = str(val).strip()
-    if not s or s.lower() == "nan":
+    if s == "" or s.lower() == "nan":
         return None
     dt = pd.to_datetime(s, dayfirst=True, errors="coerce")
     if pd.isna(dt):
@@ -269,7 +279,192 @@ def sanitizar_registos_clientes(registos: list[dict]) -> list[dict]:
     return limpos
 
 
-@st.cache_data
+def _paginar_query_supabase(query_builder, page_size: int = 1000) -> list[dict]:
+    """Executa uma query do Supabase paginando automaticamente caso ultrapasse 1000 linhas."""
+    todos = []
+    inicio = 0
+    while True:
+        resp = query_builder.range(inicio, inicio + page_size - 1).execute()
+        linhas = resp.data or []
+        if not linhas:
+            break
+        todos.extend(linhas)
+        if len(linhas) < page_size:
+            break
+        inicio += page_size
+    return todos
+
+
+# ==============================================================================
+# CONSULTAS OTIMIZADAS NO SUPABASE (COM CACHE E FILTROS NA QUERY)
+# ==============================================================================
+@st.cache_data(ttl=300, show_spinner=False)
+def obter_metadados_filtros(_sb: Client) -> dict:
+    """Carrega apenas as colunas necessárias para popular os filtros da barra lateral."""
+    linhas_cli = _paginar_query_supabase(_sb.table("clientes").select("vendedor, localidade"))
+    linhas_ven = _paginar_query_supabase(_sb.table("vendas").select("vendedor, doc, data"))
+
+    vendedores = sorted(
+        {
+            str(r["vendedor"]).strip()
+            for r in (linhas_cli + linhas_ven)
+            if r.get("vendedor") is not None and str(r["vendedor"]).strip() != ""
+        }
+    )
+
+    zonas = sorted(
+        {
+            str(r["localidade"]).strip()
+            for r in linhas_cli
+            if r.get("localidade") is not None and str(r["localidade"]).strip() != ""
+        }
+    )
+
+    docs = sorted(
+        {
+            str(r["doc"]).strip()
+            for r in linhas_ven
+            if r.get("doc") is not None and str(r["doc"]).strip() != ""
+        }
+    )
+
+    datas_validas = pd.to_datetime(
+        [r["data"] for r in linhas_ven if r.get("data")], errors="coerce"
+    ).dropna()
+
+    if not datas_validas.empty:
+        min_date = datas_validas.min().to_pydatetime()
+        max_date = datas_validas.max().to_pydatetime()
+    else:
+        min_date = datetime.now() - timedelta(days=90)
+        max_date = datetime.now()
+
+    return {
+        "vendedores": vendedores,
+        "zonas": zonas,
+        "docs": docs,
+        "min_date": min_date,
+        "max_date": max_date,
+    }
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def buscar_clientes_filtrados(
+    _sb: Client,
+    vendedores: tuple[str, ...],
+    zonas: tuple[str, ...],
+    prefixo_cp: str,
+) -> pd.DataFrame:
+    """Consulta `clientes` aplicando os filtros diretamente no Supabase."""
+    query = _sb.table("clientes").select(",".join(COLUNAS_CLIENTES_SUPA))
+
+    if vendedores:
+        query = query.in_("vendedor", list(vendedores))
+    if zonas:
+        query = query.in_("localidade", list(zonas))
+    if prefixo_cp:
+        # Se cod_postal for numérico ou texto no Postgres, tenta filtrar por texto/faixa se possível
+        cp_limpo = limpar_codigo_postal(prefixo_cp)
+        if cp_limpo:
+            query = query.ilike("cod_postal", f"{cp_limpo}%")
+
+    try:
+        registos = _paginar_query_supabase(query)
+    except Exception:
+        # Fallback caso `cod_postal` seja coluna inteira e não aceite `ilike` diretamente
+        query_base = _sb.table("clientes").select(",".join(COLUNAS_CLIENTES_SUPA))
+        if vendedores:
+            query_base = query_base.in_("vendedor", list(vendedores))
+        if zonas:
+            query_base = query_base.in_("localidade", list(zonas))
+        registos = _paginar_query_supabase(query_base)
+
+    if not registos:
+        return pd.DataFrame(columns=COLUNAS_CLIENTES_SUPA)
+
+    df_sb = pd.DataFrame(registos)
+
+    if "numero" in df_sb.columns:
+        df_sb["numero"] = df_sb["numero"].apply(limpar_codigo_cliente)
+
+    for col in ["telefone", "telemovel"]:
+        if col in df_sb.columns:
+            df_sb[col] = df_sb[col].apply(
+                lambda v: "" if v is None or pd.isna(v) else limpar_codigo_cliente(v)
+            )
+
+    if "cod_postal" in df_sb.columns:
+        df_sb["cod_postal"] = df_sb["cod_postal"].apply(
+            lambda v: "" if v is None or pd.isna(v) else limpar_codigo_postal(v)
+        )
+        if prefixo_cp:
+            cp_limpo = limpar_codigo_postal(prefixo_cp)
+            if cp_limpo:
+                df_sb = df_sb[df_sb["cod_postal"].str.startswith(cp_limpo)].copy()
+
+    for col in df_sb.columns:
+        if col != "numero":
+            df_sb[col] = df_sb[col].fillna("").astype(str).str.replace("nan", "", case=False)
+
+    return df_sb
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def buscar_vendas_filtradas(
+    _sb: Client,
+    vendedores: tuple[str, ...],
+    docs: tuple[str, ...],
+    data_ini: str | None,
+    data_fim: str | None,
+    excluir_cancelados: bool,
+) -> tuple[pd.DataFrame, str | None]:
+    """Consulta `vendas` aplicando os filtros diretamente no Supabase."""
+    try:
+        query = _sb.table("vendas").select(",".join(COLUNAS_VENDAS_SUPA))
+
+        if excluir_cancelados:
+            query = query.eq("cancelado", False)
+        if vendedores:
+            query = query.in_("vendedor", list(vendedores))
+        if docs:
+            query = query.in_("doc", list(docs))
+        if data_ini:
+            query = query.gte("data", data_ini)
+        if data_fim:
+            query = query.lte("data", data_fim)
+
+        registos = _paginar_query_supabase(query)
+    except Exception as e:
+        return pd.DataFrame(columns=COLUNAS_VENDAS_SUPA), f"{e}\n{traceback.format_exc()}"
+
+    if not registos:
+        return pd.DataFrame(columns=COLUNAS_VENDAS_SUPA), None
+
+    df_sb = pd.DataFrame(registos)
+
+    if "numero_cliente" in df_sb.columns:
+        df_sb["numero_cliente"] = df_sb["numero_cliente"].apply(limpar_codigo_cliente)
+
+    if "desconto" in df_sb.columns:
+        df_sb["desconto"] = df_sb["desconto"].apply(
+            lambda v: "" if v is None or pd.isna(v) else (limpar_desconto(v) or "")
+        )
+
+    if "valor" in df_sb.columns:
+        df_sb["valor"] = pd.to_numeric(df_sb["valor"], errors="coerce").fillna(0.0)
+
+    if "cancelado" in df_sb.columns:
+        df_sb["cancelado"] = df_sb["cancelado"].fillna(False).astype(bool)
+    else:
+        df_sb["cancelado"] = False
+
+    return df_sb, None
+
+
+# ==============================================================================
+# LEITURA E SINCRONIZAÇÃO DE CSVs (GITHUB -> SUPABASE)
+# ==============================================================================
+@st.cache_data(ttl=600, show_spinner=False)
 def load_clientes_csv_github(url: str):
     df_temp = None
     for sep in [",", ";"]:
@@ -314,54 +509,6 @@ def load_clientes_csv_github(url: str):
     return df_temp, colunas_em_falta
 
 
-def carregar_clientes_supabase(sb: Client, page_size: int = 1000) -> pd.DataFrame:
-    todos_registos = []
-    inicio = 0
-
-    while True:
-        resposta = (
-            sb.table("clientes")
-            .select("*")
-            .range(inicio, inicio + page_size - 1)
-            .execute()
-        )
-        linhas = resposta.data or []
-        if not linhas:
-            break
-
-        todos_registos.extend(linhas)
-        if len(linhas) < page_size:
-            break
-        inicio += page_size
-
-    if not todos_registos:
-        return pd.DataFrame(
-            columns=["numero", "nome", "morada", "localidade", "telefone", "telemovel", "vendedor", "cod_postal"]
-        )
-
-    df_sb = pd.DataFrame(todos_registos)
-
-    if "numero" in df_sb.columns:
-        df_sb["numero"] = df_sb["numero"].apply(limpar_codigo_cliente)
-
-    for col in ["telefone", "telemovel"]:
-        if col in df_sb.columns:
-            df_sb[col] = df_sb[col].apply(lambda v: "" if v is None or pd.isna(v) else limpar_codigo_cliente(v))
-
-    if "cod_postal" in df_sb.columns:
-        df_sb["cod_postal"] = df_sb["cod_postal"].apply(lambda v: "" if v is None or pd.isna(v) else limpar_codigo_postal(v))
-
-    if "inactivo" in df_sb.columns:
-        df_sb = df_sb.drop(columns=["inactivo"])
-
-    for col in df_sb.columns:
-        if col not in ["numero"]:
-            df_sb[col] = df_sb[col].fillna("").astype(str).str.replace("nan", "", case=False)
-
-    return df_sb
-
-
-# Função auxiliar pura (sem @st.cache_data) para ler o CSV do SAGE apenas sob clique do botão
 def baixar_e_ler_sage_csv(url: str, logs: list[str]) -> tuple[pd.DataFrame, dict]:
     diag = {
         "url": url,
@@ -554,7 +701,6 @@ def atualizar_vendas_supabase_do_sage(sb: Client, url_sage: str, batch_size: int
         registrar_log(logs, "ERRO: Nenhum registo válido encontrado para inserir em `vendas`.")
         raise ValueError("Nenhum registo válido encontrado em SAGE.csv após o mapeamento.")
 
-    # Apaga toda a tabela `vendas` antes de reenviar
     deletado = False
     filtros_delete = [
         ("id.not.is.null", lambda q: q.not_.is_("id", "null")),
@@ -603,51 +749,6 @@ def atualizar_vendas_supabase_do_sage(sb: Client, url_sage: str, batch_size: int
     }
 
 
-def carregar_vendas_supabase(sb: Client, page_size: int = 1000) -> tuple[pd.DataFrame, str | None]:
-    todos_registos = []
-    inicio = 0
-
-    try:
-        while True:
-            resposta = (
-                sb.table("vendas")
-                .select("*")
-                .range(inicio, inicio + page_size - 1)
-                .execute()
-            )
-            linhas = resposta.data or []
-            if not linhas:
-                break
-
-            todos_registos.extend(linhas)
-            if len(linhas) < page_size:
-                break
-            inicio += page_size
-    except Exception as e:
-        return pd.DataFrame(columns=COLUNAS_VENDAS_SUPA), f"{e}\n{traceback.format_exc()}"
-
-    if not todos_registos:
-        return pd.DataFrame(columns=COLUNAS_VENDAS_SUPA), None
-
-    df_sb = pd.DataFrame(todos_registos)
-
-    if "numero_cliente" in df_sb.columns:
-        df_sb["numero_cliente"] = df_sb["numero_cliente"].apply(limpar_codigo_cliente)
-
-    if "desconto" in df_sb.columns:
-        df_sb["desconto"] = df_sb["desconto"].apply(lambda v: "" if v is None or pd.isna(v) else (limpar_desconto(v) or ""))
-
-    if "valor" in df_sb.columns:
-        df_sb["valor"] = pd.to_numeric(df_sb["valor"], errors="coerce").fillna(0.0)
-
-    if "cancelado" in df_sb.columns:
-        df_sb["cancelado"] = df_sb["cancelado"].fillna(False).astype(bool)
-    else:
-        df_sb["cancelado"] = False
-
-    return df_sb, None
-
-
 def preparar_df_clientes_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
     if df_dados is None or df_dados.empty:
         return pd.DataFrame()
@@ -681,31 +782,13 @@ def preparar_df_clientes_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
     return df_prep
 
 
-def obter_numeros_existentes_supabase(sb: Client, page_size: int = 1000) -> set[str]:
-    existentes = set()
-    inicio = 0
-
-    while True:
-        resposta = (
-            sb.table("clientes")
-            .select("numero")
-            .range(inicio, inicio + page_size - 1)
-            .execute()
-        )
-        linhas = resposta.data or []
-        if not linhas:
-            break
-
-        for linha in linhas:
-            num_limpo = limpar_codigo_cliente(linha.get("numero"))
-            if num_limpo:
-                existentes.add(num_limpo)
-
-        if len(linhas) < page_size:
-            break
-        inicio += page_size
-
-    return existentes
+def obter_numeros_existentes_supabase(sb: Client) -> set[str]:
+    linhas = _paginar_query_supabase(sb.table("clientes").select("numero"))
+    return {
+        limpar_codigo_cliente(linha.get("numero"))
+        for linha in linhas
+        if limpar_codigo_cliente(linha.get("numero"))
+    }
 
 
 def sincronizar_clientes_csv_para_supabase(sb: Client, df_csv_clientes: pd.DataFrame, batch_size: int = 500) -> dict:
@@ -737,166 +820,144 @@ def sincronizar_clientes_csv_para_supabase(sb: Client, df_csv_clientes: pd.DataF
 
 
 # ==============================================================================
-# 1. CARREGAMENTO APENAS A PARTIR DO SUPABASE (SEM RODAR SAGE AO ABRIR)
+# 1. FILTROS LATERAIS (POPULADOS COM CACHE LEVE)
 # ==============================================================================
 supabase = init_supabase()
 
 try:
-    df_clientes = carregar_clientes_supabase(supabase)
-except Exception as e:
-    st.error(f"Erro ao carregar `clientes` do Supabase: {e}")
-    df_clientes = pd.DataFrame()
+    meta = obter_metadados_filtros(supabase)
+except Exception as e_meta:
+    st.error(f"Erro ao carregar opções de filtro do Supabase: {e_meta}")
+    meta = {
+        "vendedores": [],
+        "zonas": [],
+        "docs": [],
+        "min_date": datetime.now() - timedelta(days=90),
+        "max_date": datetime.now(),
+    }
 
-df_vendas, erro_leitura_vendas = carregar_vendas_supabase(supabase)
-if erro_leitura_vendas:
-    st.warning("Não foi possível ler a tabela `vendas` no Supabase agora (veja o log abaixo).")
+min_date = meta["min_date"]
+max_date = meta["max_date"]
+if min_date > max_date:
+    min_date, max_date = max_date, min_date
+
+st.sidebar.header("🎚️ Filtros")
+
+vendedores_selecionados = st.sidebar.multiselect(
+    "🦸 Vendedor (vazio = todos)",
+    options=meta["vendedores"],
+    default=[],
+)
+
+zonas_selecionadas = st.sidebar.multiselect(
+    "🌍 Zona / Localidade (vazio = todas)",
+    options=meta["zonas"],
+    default=[],
+)
+
+prefixo_cp = st.sidebar.text_input(
+    "📮 Prefixo Cód. Postal (ex: 4400)",
+    value="",
+    help="Filtra clientes cujo código postal começa por estes dígitos.",
+).strip()
+
+st.sidebar.header("📊 Quantidade de Clientes")
+qtd_com_mov = st.sidebar.number_input("Com Movimentação", min_value=0, value=3, step=1)
+qtd_sem_mov = st.sidebar.number_input("Sem Movimentação", min_value=0, value=3, step=1)
+
+st.sidebar.markdown("---")
+
+default_start = min(max(min_date, max_date - timedelta(days=90)), max_date)
+default_end = max_date
+intervalo_datas = st.sidebar.date_input(
+    "📅 Intervalo de Datas",
+    value=(default_start.date(), default_end.date()),
+    min_value=min_date.date(),
+    max_value=max_date.date(),
+)
+
+docs_unicos = meta["docs"]
+default_docs = [d for d in docs_unicos if "ft" in d.lower()] or docs_unicos
+docs_selecionados = st.sidebar.multiselect(
+    "📄 Documento (Vendas Supabase)",
+    options=docs_unicos,
+    default=default_docs,
+)
+
+excluir_cancelados = st.sidebar.checkbox(
+    "🚫 Excluir documentos cancelados (`Vias = -1`)",
+    value=True,
+)
 
 
 # ==============================================================================
-# 2. FILTROS E CRUZAMENTO DE DADOS
+# 2. CONSULTA FILTRADA DIRETO NO SUPABASE E CRUZAMENTO
 # ==============================================================================
+data_ini_str = None
+data_fim_str = None
+if isinstance(intervalo_datas, (list, tuple)) and len(intervalo_datas) == 2:
+    d_ini, d_fim = intervalo_datas
+    if d_ini:
+        data_ini_str = d_ini.strftime("%Y-%m-%d")
+    if d_fim:
+        data_fim_str = d_fim.strftime("%Y-%m-%d")
+
 df_clientes_vendas_final = pd.DataFrame()
 df_vendas_exibicao = pd.DataFrame()
+erro_leitura_vendas = None
 
 try:
-    col_zona_cli = next(
-        (c for c in df_clientes.columns if "descrição" in c.strip().lower() and "zona" in c.strip().lower()),
-        None,
-    )
-    if not col_zona_cli:
-        col_zona_cli = next(
-            (c for c in df_clientes.columns if "zona" in c.strip().lower() or "localidade" in c.strip().lower()),
-            None,
-        )
-
-    col_doc_vendas = "doc" if "doc" in df_vendas.columns else None
-    col_vend_vendas = "vendedor" if "vendedor" in df_vendas.columns else None
-    col_data_vendas = "data" if "data" in df_vendas.columns else None
-    col_valor_vendas = "valor" if "valor" in df_vendas.columns else None
-    col_cliente_vendas = "numero_cliente" if "numero_cliente" in df_vendas.columns else None
-
-    df_vendas_filt = df_vendas.copy()
-    if col_data_vendas and not df_vendas_filt.empty:
-        df_vendas_filt[col_data_vendas] = pd.to_datetime(df_vendas_filt[col_data_vendas], errors="coerce")
-        min_date = df_vendas_filt[col_data_vendas].min()
-        max_date = df_vendas_filt[col_data_vendas].max()
-        if pd.isna(min_date):
-            min_date = datetime.now() - timedelta(days=90)
-        if pd.isna(max_date):
-            max_date = datetime.now()
-    else:
-        min_date = datetime.now() - timedelta(days=90)
-        max_date = datetime.now()
-
-    if min_date > max_date:
-        min_date, max_date = max_date, min_date
-
-    st.sidebar.header("🎚️ Filtros")
-
-    vendedores_selecionados = []
-    if col_vend_vendas and not df_vendas_filt.empty:
-        vendedores_unicos = sorted(
-            v for v in df_vendas_filt[col_vend_vendas].dropna().astype(str).unique() if v.strip() != ""
-        )
-        vendedores_selecionados = st.sidebar.multiselect(
-            "🦸 Vendedor", options=vendedores_unicos, default=vendedores_unicos
-        )
-
-    zonas_cli_selecionadas = []
-    if col_zona_cli and not df_clientes.empty:
-        zonas_cli_unicas = sorted(
-            z for z in df_clientes[col_zona_cli].dropna().astype(str).unique() if z.strip() != ""
-        )
-        zonas_cli_selecionadas = st.sidebar.multiselect(
-            "🌍 Zona / Localidade (Clientes Supabase)", options=zonas_cli_unicas, default=zonas_cli_unicas
-        )
-
-    st.sidebar.header("📊 Quantidade de Clientes")
-    qtd_com_mov = st.sidebar.number_input("Com Movimentação", min_value=0, value=3, step=1)
-    qtd_sem_mov = st.sidebar.number_input("Sem Movimentação", min_value=0, value=3, step=1)
-
-    st.sidebar.markdown("---")
-
-    default_start = min(max(min_date, max_date - timedelta(days=90)), max_date)
-    default_end = max_date
-    intervalo_datas = st.sidebar.date_input(
-        "📅 Intervalo de Datas",
-        value=(default_start.date(), default_end.date()),
-        min_value=min_date.date(),
-        max_value=max_date.date(),
+    df_clientes_filt = buscar_clientes_filtrados(
+        supabase,
+        vendedores=tuple(vendedores_selecionados),
+        zonas=tuple(zonas_selecionadas),
+        prefixo_cp=prefixo_cp,
     )
 
-    docs_selecionados = []
-    if col_doc_vendas and not df_vendas_filt.empty:
-        docs_unicos = sorted(
-            d for d in df_vendas_filt[col_doc_vendas].dropna().astype(str).unique() if d.strip() != ""
-        )
-        default_docs = [d for d in docs_unicos if "ft" in d.lower()]
-        if not default_docs:
-            default_docs = docs_unicos
-        docs_selecionados = st.sidebar.multiselect(
-            "📄 Documento (Vendas Supabase)", options=docs_unicos, default=default_docs
-        )
-
-    excluir_cancelados = st.sidebar.checkbox("🚫 Excluir documentos cancelados (`Vias = -1`)", value=True)
-
-    if excluir_cancelados and "cancelado" in df_vendas_filt.columns and not df_vendas_filt.empty:
-        df_vendas_filt = df_vendas_filt[~df_vendas_filt["cancelado"].astype(bool)]
-    if col_doc_vendas and docs_selecionados and not df_vendas_filt.empty:
-        df_vendas_filt = df_vendas_filt[df_vendas_filt[col_doc_vendas].astype(str).isin(docs_selecionados)]
-    if col_vend_vendas and vendedores_selecionados and not df_vendas_filt.empty:
-        df_vendas_filt = df_vendas_filt[df_vendas_filt[col_vend_vendas].astype(str).isin(vendedores_selecionados)]
-    if col_data_vendas and not df_vendas_filt.empty:
-        if isinstance(intervalo_datas, (list, tuple)) and len(intervalo_datas) == 2:
-            d_ini, d_fim = intervalo_datas
-            if d_ini and d_fim:
-                df_vendas_filt = df_vendas_filt[
-                    (df_vendas_filt[col_data_vendas] >= pd.to_datetime(d_ini))
-                    & (df_vendas_filt[col_data_vendas] <= pd.to_datetime(d_fim))
-                ]
-
-    df_clientes_filt = df_clientes.copy()
-    if col_zona_cli and zonas_cli_selecionadas and not df_clientes_filt.empty:
-        df_clientes_filt = df_clientes_filt[df_clientes_filt[col_zona_cli].astype(str).isin(zonas_cli_selecionadas)]
-
-    col_cliente_clientes = next(
-        (c for c in df_clientes_filt.columns if c.strip().lower() in ["numero", "número", "cliente"]),
-        None,
+    df_vendas_filt, erro_leitura_vendas = buscar_vendas_filtradas(
+        supabase,
+        vendedores=tuple(vendedores_selecionados),
+        docs=tuple(docs_selecionados),
+        data_ini=data_ini_str,
+        data_fim=data_fim_str,
+        excluir_cancelados=excluir_cancelados,
     )
 
-    df_clientes_vendas = df_clientes_filt.copy()
-    if col_valor_vendas and col_cliente_vendas and col_cliente_clientes and not df_clientes_vendas.empty:
+    if erro_leitura_vendas:
+        st.warning("Não foi possível ler a tabela `vendas` no Supabase agora (veja o log abaixo).")
+
+    if not df_clientes_filt.empty:
         if not df_vendas_filt.empty:
-            df_vendas_calc = df_vendas_filt.copy()
-            df_vendas_calc[col_valor_vendas] = pd.to_numeric(df_vendas_calc[col_valor_vendas], errors="coerce").fillna(0.0)
-            df_vendas_calc[col_cliente_vendas] = df_vendas_calc[col_cliente_vendas].apply(limpar_codigo_cliente)
-            df_vendas_calc = df_vendas_calc[df_vendas_calc[col_cliente_vendas] != ""]
-
-            df_agregado = df_vendas_calc.groupby(col_cliente_vendas, as_index=False)[col_valor_vendas].sum()
-            df_agregado.rename(columns={col_valor_vendas: "Venda no Periodo"}, inplace=True)
+            df_vendas_calc = df_vendas_filt[df_vendas_filt["numero_cliente"] != ""].copy()
+            df_agregado = df_vendas_calc.groupby("numero_cliente", as_index=False)["valor"].sum()
+            df_agregado.rename(columns={"valor": "Venda no Periodo"}, inplace=True)
         else:
-            df_agregado = pd.DataFrame(columns=[col_cliente_vendas, "Venda no Periodo"])
-
-        df_clientes_vendas[col_cliente_clientes] = df_clientes_vendas[col_cliente_clientes].apply(limpar_codigo_cliente)
+            df_agregado = pd.DataFrame(columns=["numero_cliente", "Venda no Periodo"])
 
         df_clientes_vendas = pd.merge(
-            df_clientes_vendas,
+            df_clientes_filt,
             df_agregado,
-            left_on=col_cliente_clientes,
-            right_on=col_cliente_vendas,
+            left_on="numero",
+            right_on="numero_cliente",
             how="left",
         )
-        if col_cliente_vendas in df_clientes_vendas.columns and col_cliente_vendas != col_cliente_clientes:
-            df_clientes_vendas = df_clientes_vendas.drop(columns=[col_cliente_vendas])
+        if "numero_cliente" in df_clientes_vendas.columns:
+            df_clientes_vendas = df_clientes_vendas.drop(columns=["numero_cliente"])
 
         df_clientes_vendas["Venda no Periodo"] = df_clientes_vendas["Venda no Periodo"].fillna(0.0)
 
-        df_com_mov = df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] > 0].head(qtd_com_mov)
-        df_sem_mov = df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] == 0].head(qtd_sem_mov)
+        df_com_mov = (
+            df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] > 0]
+            .sort_values(by="Venda no Periodo", ascending=False)
+            .head(qtd_com_mov)
+        )
+        df_sem_mov = (
+            df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] == 0]
+            .sort_values(by="nome", ascending=True)
+            .head(qtd_sem_mov)
+        )
 
         df_clientes_vendas_final = pd.concat([df_com_mov, df_sem_mov]).reset_index(drop=True)
-    else:
-        df_clientes_vendas_final = df_clientes_vendas
 
     colunas_desejadas = [c for c in COLUNAS_VENDAS_SUPA if c in df_vendas_filt.columns]
     df_vendas_exibicao = df_vendas_filt[colunas_desejadas] if colunas_desejadas else df_vendas_filt
@@ -929,12 +990,11 @@ try:
 
     df_preview_sb = preparar_df_clientes_supabase(df_csv_github)
     st.caption(f"Fonte GitHub (`clientes.csv`): {len(df_preview_sb)} registo(s) único(s) por `numero`.")
-    #if not df_preview_sb.empty:
-    #    st.dataframe(df_preview_sb.head(5), use_container_width=True)
 
     if st.button("🚀 Subir / Atualizar clientes do CSV para o Supabase", type="primary", key="btn_sync_clientes"):
         res_cli = sincronizar_clientes_csv_para_supabase(supabase, df_csv_github)
         st.session_state["resultado_supabase"] = {"ok": True, "dados": res_cli}
+        st.cache_data.clear()
         st.rerun()
 
     if "resultado_supabase" in st.session_state:
@@ -974,6 +1034,7 @@ if clicou_atualizar_sage:
         with st.spinner("A apagar `vendas` e reenviar dados do SAGE..."):
             res_sage = atualizar_vendas_supabase_do_sage(supabase, URL_SAGE)
         st.session_state["resultado_sage_manual"] = {"ok": True, "dados": res_sage}
+        st.cache_data.clear()
         st.rerun()
     except Exception as err_sage:
         st.session_state["resultado_sage_manual"] = {
@@ -1002,4 +1063,3 @@ if erro_leitura_vendas:
         st.code(erro_leitura_vendas, language="text")
 
 st.markdown("---")
-

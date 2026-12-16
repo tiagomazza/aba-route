@@ -539,7 +539,6 @@ def atualizar_vendas_supabase_do_sage(sb: Client, url_sage: str, batch_size: int
         registrar_log(logs, "ERRO: Nenhum registo válido encontrado para inserir em `vendas`.")
         raise ValueError("Nenhum registo válido encontrado em SAGE.csv após o mapeamento.")
 
-    # Apaga toda a tabela `vendas` antes de reenviar
     deletado = False
     filtros_delete = [
         ("id.not.is.null", lambda q: q.not_.is_("id", "null")),
@@ -735,10 +734,14 @@ if erro_leitura_vendas:
 
 
 # ==============================================================================
-# 2. FILTROS E CRUZAMENTO DE DADOS
+# 2. FILTROS E CRUZAMENTO DE DADOS (EM MEMÓRIA)
 # ==============================================================================
-df_clientes_vendas_final = pd.DataFrame()
-df_vendas_exibicao = pd.DataFrame()
+qtd_clientes_carregados = len(df_clientes)
+qtd_vendas_carregadas = len(df_vendas)
+qtd_clientes_filtrados = 0
+qtd_vendas_filtradas = 0
+qtd_com_mov_exibidos = 0
+qtd_sem_mov_exibidos = 0
 
 try:
     col_zona_cli = next(
@@ -841,6 +844,9 @@ try:
     if col_zona_cli and zonas_cli_selecionadas and not df_clientes_filt.empty:
         df_clientes_filt = df_clientes_filt[df_clientes_filt[col_zona_cli].astype(str).isin(zonas_cli_selecionadas)]
 
+    qtd_clientes_filtrados = len(df_clientes_filt)
+    qtd_vendas_filtradas = len(df_vendas_filt)
+
     col_cliente_clientes = next(
         (c for c in df_clientes_filt.columns if c.strip().lower() in ["numero", "número", "cliente"]),
         None,
@@ -875,13 +881,8 @@ try:
 
         df_com_mov = df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] > 0].head(qtd_com_mov)
         df_sem_mov = df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] == 0].head(qtd_sem_mov)
-
-        df_clientes_vendas_final = pd.concat([df_com_mov, df_sem_mov]).reset_index(drop=True)
-    else:
-        df_clientes_vendas_final = df_clientes_vendas
-
-    colunas_desejadas = [c for c in COLUNAS_VENDAS_SUPA if c in df_vendas_filt.columns]
-    df_vendas_exibicao = df_vendas_filt[colunas_desejadas] if colunas_desejadas else df_vendas_filt
+        qtd_com_mov_exibidos = len(df_com_mov)
+        qtd_sem_mov_exibidos = len(df_sem_mov)
 
 except Exception as e_filtros:
     st.error(f"Erro ao aplicar filtros ou cruzamento: {e_filtros}")
@@ -890,17 +891,26 @@ except Exception as e_filtros:
 
 
 # ==============================================================================
-# 3. EXIBIÇÃO PRINCIPAL (DADOS DO SUPABASE)
+# 3. QUANTIDADES CARREGADAS E CALCULADAS (SEM EXIBIR DADOS)
 # ==============================================================================
-st.subheader("📁 Clientes com Venda no Período (Fontes: Tabelas `clientes` e `vendas` no Supabase)")
-st.dataframe(df_clientes_vendas_final, use_container_width=True)
+st.subheader("📊 Quantidades Carregadas do Supabase")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Clientes carregados (`clientes`)", qtd_clientes_carregados)
+c2.metric("Vendas carregadas (`vendas`)", qtd_vendas_carregadas)
+c3.metric("Clientes após filtro", qtd_clientes_filtrados)
+c4.metric("Vendas após filtro", qtd_vendas_filtradas)
+
+st.caption(
+    f"Seleção atual: {qtd_com_mov_exibidos} cliente(s) com movimentação e "
+    f"{qtd_sem_mov_exibidos} cliente(s) sem movimentação."
+)
 
 st.markdown("---")
 
 # ==============================================================================
 # 4. SINCRONIZAÇÃO DE CLIENTES (CSV -> SUPABASE `clientes`)
 # ==============================================================================
-st.subheader("☁️ Subir / Sincronizar CSV de Clientes do GitHub para o Supabase (`numero` único)")
+st.subheader("☁️ Sincronizar CSV de Clientes do GitHub para o Supabase")
 try:
     df_csv_github, colunas_cli_em_falta = load_clientes_csv_github(URL_CLIENTES)
     if colunas_cli_em_falta:
@@ -910,9 +920,10 @@ try:
         )
 
     df_preview_sb = preparar_df_clientes_supabase(df_csv_github)
-    st.caption(f"Fonte GitHub (`clientes.csv`): {len(df_preview_sb)} registo(s) único(s) por `numero`.")
-    if not df_preview_sb.empty:
-        st.dataframe(df_preview_sb.head(5), use_container_width=True)
+    st.info(
+        f"Registos únicos prontos no `clientes.csv`: **{len(df_preview_sb)}** "
+        "(`inactivo` enviado sempre como `NULL`)."
+    )
 
     if st.button("🚀 Subir / Atualizar clientes do CSV para o Supabase", type="primary", key="btn_sync_clientes"):
         res_cli = sincronizar_clientes_csv_para_supabase(supabase, df_csv_github)
@@ -982,11 +993,3 @@ if "resultado_sage_manual" in st.session_state:
 if erro_leitura_vendas:
     with st.expander("📋 Erro de leitura na tabela `vendas`"):
         st.code(erro_leitura_vendas, language="text")
-
-st.markdown("---")
-
-# ==============================================================================
-# 6. TABELA VENDAS FINAL (DO SUPABASE)
-# ==============================================================================
-st.subheader("📁 Vendas (Fonte: Tabela `vendas` no Supabase - Filtrado)")
-st.dataframe(df_vendas_exibicao, use_container_width=True)

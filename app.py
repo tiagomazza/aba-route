@@ -116,9 +116,70 @@ def formatar_euros(valor: float) -> str:
     except (TypeError, ValueError):
         val = 0.0
     texto = f"{val:,.2f}"
-    # Converte separadores de 1,234.56 para 1.234,56
     texto = texto.replace(",", "X").replace(".", ",").replace("X", ".")
     return f"{texto} €"
+
+
+def extrair_partes_cp7(cp_raw) -> tuple[str, int] | None:
+    """Extrai (4_primeiros_digitos, ultimos_3_digitos_int) de um código postal de 7 dígitos."""
+    digitos = limpar_codigo_postal(cp_raw)
+    if len(digitos) < 7:
+        return None
+    cp7 = digitos[:7]
+    prefixo4 = cp7[:4]
+    try:
+        ultimos3 = int(cp7[4:7])
+    except ValueError:
+        return None
+    return prefixo4, ultimos3
+
+
+def encontrar_sem_mov_mais_proximo(
+    row_mov: pd.Series,
+    df_sem_mov_pool: pd.DataFrame,
+    usados_numeros: set[str],
+) -> pd.Series | None:
+    """
+    Busca um cliente sem movimentação com os mesmos 4 primeiros dígitos do CP
+    e os últimos 3 dígitos mais próximos (acima ou abaixo) do cliente movimentado.
+    """
+    if df_sem_mov_pool.empty:
+        return None
+
+    partes_mov = extrair_partes_cp7(row_mov.get("cod_postal", ""))
+    if not partes_mov:
+        return None
+
+    prefixo4_mov, ultimos3_mov = partes_mov
+    num_mov = str(row_mov.get("numero", "")).strip()
+
+    candidatos = []
+    for _, cand in df_sem_mov_pool.iterrows():
+        num_cand = str(cand.get("numero", "")).strip()
+        if num_cand == num_mov:
+            continue
+
+        partes_cand = extrair_partes_cp7(cand.get("cod_postal", ""))
+        if not partes_cand:
+            continue
+
+        prefixo4_cand, ultimos3_cand = partes_cand
+        if prefixo4_cand != prefixo4_mov:
+            continue
+
+        distancia = abs(ultimos3_cand - ultimos3_mov)
+        ja_usado = 1 if (num_cand and num_cand in usados_numeros) else 0
+        candidatos.append((ja_usado, distancia, ultimos3_cand, str(cand.get("nome", "")), cand))
+
+    if not candidatos:
+        return None
+
+    candidatos.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    melhor_cand = candidatos[0][4]
+    num_escolhido = str(melhor_cand.get("numero", "")).strip()
+    if num_escolhido:
+        usados_numeros.add(num_escolhido)
+    return melhor_cand
 
 
 def registrar_log(logs: list[str], mensagem: str) -> None:
@@ -829,6 +890,54 @@ def sincronizar_clientes_csv_para_supabase(sb: Client, df_csv_clientes: pd.DataF
     }
 
 
+def renderizar_linha_cliente(row: pd.Series, df_vendas_filt: pd.DataFrame, chave_base: str) -> None:
+    valor_venda = float(row.get("Venda no Periodo", 0.0) or 0.0)
+    icone = "🟢" if valor_venda > 0 else "🔴"
+    nome_cliente = str(row.get("nome", "")).strip() or "(Sem nome)"
+    valor_fmt = formatar_euros(valor_venda)
+    num_cli = str(row.get("numero", "")).strip()
+
+    col_info, col_btn = st.columns([4, 1.2])
+
+    with col_info:
+        st.markdown(f"**{icone} {nome_cliente}** — `{valor_fmt}`")
+
+    with col_btn:
+        chave_detalhe = f"mostrar_detalhe_{chave_base}"
+        if chave_detalhe not in st.session_state:
+            st.session_state[chave_detalhe] = False
+
+        rotulo_btn = "🔼 Ocultar detalhes" if st.session_state[chave_detalhe] else "🔍 Ver detalhes"
+        if st.button(rotulo_btn, key=f"btn_{chave_detalhe}", use_container_width=True):
+            st.session_state[chave_detalhe] = not st.session_state[chave_detalhe]
+            st.rerun()
+
+    if st.session_state.get(chave_detalhe, False):
+        with st.container(border=True):
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                st.write(f"**Nº Cliente:** {num_cli or '—'}")
+                st.write(f"**Vendedor:** {row.get('vendedor') or '—'}")
+            with c2:
+                st.write(f"**Localidade:** {row.get('localidade') or '—'}")
+                st.write(f"**Cód. Postal:** {row.get('cod_postal') or '—'}")
+            with c3:
+                st.write(f"**Telefone:** {row.get('telefone') or '—'}")
+                st.write(f"**Telemóvel:** {row.get('telemovel') or '—'}")
+
+            st.write(f"**Morada:** {row.get('morada') or '—'}")
+
+            if not df_vendas_filt.empty and num_cli:
+                vendas_cli = df_vendas_filt[df_vendas_filt["numero_cliente"] == num_cli]
+                if not vendas_cli.empty:
+                    st.caption("Movimentos no período selecionado:")
+                    cols_mov = [
+                        c for c in ["data", "doc", "numero_doc", "artigo", "nome", "quantidade", "valor"]
+                        if c in vendas_cli.columns
+                    ]
+                    st.dataframe(vendas_cli[cols_mov], use_container_width=True, hide_index=True)
+
+
 # ==============================================================================
 # 1. FILTROS LATERAIS (POPULADOS COM CACHE LEVE)
 # ==============================================================================
@@ -872,8 +981,7 @@ prefixo_cp = st.sidebar.text_input(
 ).strip()
 
 st.sidebar.header("📊 Quantidade de Clientes")
-qtd_com_mov = st.sidebar.number_input("Com Movimentação", min_value=0, value=3, step=1)
-qtd_sem_mov = st.sidebar.number_input("Sem Movimentação", min_value=0, value=3, step=1)
+qtd_com_mov = st.sidebar.number_input("Clientes Movimentados", min_value=0, value=3, step=1)
 
 st.sidebar.markdown("---")
 
@@ -901,7 +1009,7 @@ excluir_cancelados = st.sidebar.checkbox(
 
 
 # ==============================================================================
-# 2. CONSULTA FILTRADA DIRETO NO SUPABASE E CRUZAMENTO
+# 2. CONSULTA FILTRADA DIRETO NO SUPABASE, CRUZAMENTO E EMPARELHAMENTO
 # ==============================================================================
 data_ini_str = None
 data_fim_str = None
@@ -912,7 +1020,7 @@ if isinstance(intervalo_datas, (list, tuple)) and len(intervalo_datas) == 2:
     if d_fim:
         data_fim_str = d_fim.strftime("%Y-%m-%d")
 
-df_clientes_vendas_final = pd.DataFrame()
+pares_exibicao: list[tuple[pd.Series, pd.Series | None]] = []
 df_vendas_filt = pd.DataFrame()
 erro_leitura_vendas = None
 
@@ -959,20 +1067,19 @@ try:
         df_com_mov = (
             df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] > 0]
             .sort_values(by=["Venda no Periodo", "nome"], ascending=[False, True])
-            .head(qtd_com_mov)
-        )
-        df_sem_mov = (
-            df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] == 0]
-            .sort_values(by="nome", ascending=True)
-            .head(qtd_sem_mov)
+            .head(int(qtd_com_mov))
         )
 
-        # Ordena o resultado final pelo valor de venda (maior -> menor)
-        df_clientes_vendas_final = (
-            pd.concat([df_com_mov, df_sem_mov])
-            .sort_values(by=["Venda no Periodo", "nome"], ascending=[False, True])
-            .reset_index(drop=True)
-        )
+        df_sem_mov_pool = df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] == 0].copy()
+        numeros_sem_mov_usados: set[str] = set()
+
+        for _, row_mov in df_com_mov.iterrows():
+            par_sem_mov = encontrar_sem_mov_mais_proximo(
+                row_mov=row_mov,
+                df_sem_mov_pool=df_sem_mov_pool,
+                usados_numeros=numeros_sem_mov_usados,
+            )
+            pares_exibicao.append((row_mov, par_sem_mov))
 
 except Exception as e_filtros:
     st.error(f"Erro ao aplicar filtros ou cruzamento: {e_filtros}")
@@ -981,60 +1088,24 @@ except Exception as e_filtros:
 
 
 # ==============================================================================
-# 3. EXIBIÇÃO PRINCIPAL (LISTA COM INDICADOR, NOME, VALOR EM € E BOTÃO DETALHES)
+# 3. EXIBIÇÃO PRINCIPAL (MOVIMENTADO + NÃO MOVIMENTADO PRÓXIMO POR CP)
 # ==============================================================================
-st.subheader("📁 Clientes Ordenados por Valor de Venda")
+st.subheader("📁 Clientes Movimentados e Respectivo Cliente Sem Movimentação Próximo")
 
-if df_clientes_vendas_final.empty:
-    st.info("Nenhum cliente encontrado para os filtros selecionados.")
+if not pares_exibicao:
+    st.info("Nenhum cliente movimentado encontrado para os filtros selecionados.")
 else:
-    for idx, row in df_clientes_vendas_final.iterrows():
-        valor_venda = float(row.get("Venda no Periodo", 0.0) or 0.0)
-        icone = "🟢" if valor_venda > 0 else "🔴"
-        nome_cliente = str(row.get("nome", "")).strip() or "(Sem nome)"
-        valor_fmt = formatar_euros(valor_venda)
-        num_cli = str(row.get("numero", "")).strip()
+    for idx, (row_mov, row_sem_mov) in enumerate(pares_exibicao):
+        num_mov = str(row_mov.get("numero", "")).strip()
+        renderizar_linha_cliente(row_mov, df_vendas_filt, chave_base=f"mov_{num_mov}_{idx}")
 
-        col_info, col_btn = st.columns([4, 1.2])
-
-        with col_info:
-            st.markdown(f"**{icone} {nome_cliente}** — `{valor_fmt}`")
-
-        with col_btn:
-            chave_detalhe = f"mostrar_detalhe_{num_cli}_{idx}"
-            if chave_detalhe not in st.session_state:
-                st.session_state[chave_detalhe] = False
-
-            rotulo_btn = "🔼 Ocultar detalhes" if st.session_state[chave_detalhe] else "🔍 Ver detalhes"
-            if st.button(rotulo_btn, key=f"btn_{chave_detalhe}", use_container_width=True):
-                st.session_state[chave_detalhe] = not st.session_state[chave_detalhe]
-                st.rerun()
-
-        if st.session_state.get(chave_detalhe, False):
-            with st.container(border=True):
-                c1, c2, c3 = st.columns(3)
-                with c1:
-                    st.write(f"**Nº Cliente:** {num_cli or '—'}")
-                    st.write(f"**Vendedor:** {row.get('vendedor') or '—'}")
-                with c2:
-                    st.write(f"**Localidade:** {row.get('localidade') or '—'}")
-                    st.write(f"**Cód. Postal:** {row.get('cod_postal') or '—'}")
-                with c3:
-                    st.write(f"**Telefone:** {row.get('telefone') or '—'}")
-                    st.write(f"**Telemóvel:** {row.get('telemovel') or '—'}")
-
-                st.write(f"**Morada:** {row.get('morada') or '—'}")
-
-                # Mostra também os documentos de venda do cliente no período selecionado
-                if not df_vendas_filt.empty and num_cli:
-                    vendas_cli = df_vendas_filt[df_vendas_filt["numero_cliente"] == num_cli]
-                    if not vendas_cli.empty:
-                        st.caption("Movimentos no período selecionado:")
-                        cols_mov = [
-                            c for c in ["data", "doc", "numero_doc", "artigo", "nome", "quantidade", "valor"]
-                            if c in vendas_cli.columns
-                        ]
-                        st.dataframe(vendas_cli[cols_mov], use_container_width=True, hide_index=True)
+        if row_sem_mov is not None:
+            num_sem = str(row_sem_mov.get("numero", "")).strip()
+            renderizar_linha_cliente(row_sem_mov, df_vendas_filt, chave_base=f"sem_{num_sem}_{idx}")
+        else:
+            st.caption(
+                "↳ *Sem cliente não movimentado com os mesmos 4 primeiros dígitos de código postal.*"
+            )
 
         st.divider()
 

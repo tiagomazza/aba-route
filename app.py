@@ -857,7 +857,9 @@ try:
             )
         else:
             st.error(f"Erro ao apagar/reenviar a tabela `vendas` no Supabase: {estado_v['erro']}")
-
+            
+st.write("Colunas lidas no SAGE.csv:", list(df_csv_sage.columns))
+st.write("Linhas lidas no CSV:", len(df_csv_sage), "| Linhas preparadas:", len(df_preview_vendas))
     st.markdown("---")
 
     st.subheader("📁 Vendas (Fonte: Tabela `vendas` no Supabase - Filtrado)")

@@ -929,8 +929,8 @@ try:
 
     df_preview_sb = preparar_df_clientes_supabase(df_csv_github)
     st.caption(f"Fonte GitHub (`clientes.csv`): {len(df_preview_sb)} registo(s) único(s) por `numero`.")
-    if not df_preview_sb.empty:
-        st.dataframe(df_preview_sb.head(5), use_container_width=True)
+    #if not df_preview_sb.empty:
+    #    st.dataframe(df_preview_sb.head(5), use_container_width=True)
 
     if st.button("🚀 Subir / Atualizar clientes do CSV para o Supabase", type="primary", key="btn_sync_clientes"):
         res_cli = sincronizar_clientes_csv_para_supabase(supabase, df_csv_github)
@@ -1003,8 +1003,3 @@ if erro_leitura_vendas:
 
 st.markdown("---")
 
-# ==============================================================================
-# 6. TABELA VENDAS FINAL (DO SUPABASE)
-# ==============================================================================
-st.subheader("📁 Vendas (Fonte: Tabela `vendas` no Supabase - Filtrado)")
-st.dataframe(df_vendas_exibicao, use_container_width=True)

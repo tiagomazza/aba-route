@@ -1,5 +1,6 @@
 import os
 import re
+import traceback
 import unicodedata
 from datetime import datetime, timedelta
 
@@ -17,7 +18,6 @@ st.set_page_config(
 st.title("ABA-Route")
 
 # URLs diretos (Raw) dos ficheiros CSV no GitHub
-# Usados apenas para subir/sincronizar dados com o Supabase
 URL_CLIENTES = "https://raw.githubusercontent.com/tiagomazza/aba-route/main/clientes.csv"
 URL_SAGE = "https://raw.githubusercontent.com/tiagomazza/aba-sales/main/data/SAGE.csv"
 ENCODING = "latin-1"
@@ -81,6 +81,24 @@ MAPA_COLUNAS_VENDAS_SUPABASE = {
 
 COLUNAS_INT_VENDAS = {"artigo", "quantidade", "numero_cliente"}
 COLUNAS_FLOAT_VENDAS = {"valor"}
+COLUNAS_VENDAS_SUPA = [
+    "data",
+    "doc",
+    "artigo",
+    "quantidade",
+    "valor",
+    "desconto",
+    "familia",
+    "nome",
+    "vendedor",
+    "numero_cliente",
+    "cancelado",
+]
+
+
+def registrar_log_sage(logs: list[str], mensagem: str):
+    ts = datetime.now().strftime("%H:%M:%S")
+    logs.append(f"[{ts}] {mensagem}")
 
 
 @st.cache_resource
@@ -102,7 +120,7 @@ def normalizar_nome_coluna(col):
     s = str(col).strip().lower()
     s = unicodedata.normalize("NFKD", s)
     s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    # Remove sufixos entre parênteses ou colchetes, ex: "Artigo [Doc...]" -> "artigo"
+    # Remove sufixos como `[Doc...]` ou `(...)`
     s = re.sub(r"\[.*?\]|\(.*?\)", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -118,7 +136,7 @@ def verificar_colunas_obrigatorias(df, colunas_obrigatorias):
 
 
 def limpar_codigo_cliente(val):
-    if pd.isna(val):
+    if val is None or pd.isna(val):
         return ""
     s = str(val).strip()
     if s.endswith(".0"):
@@ -133,7 +151,7 @@ def limpar_codigo_cliente(val):
 
 
 def limpar_codigo_postal(val):
-    if pd.isna(val):
+    if val is None or pd.isna(val):
         return ""
     s = str(val).strip()
     if s.endswith(".0"):
@@ -164,7 +182,6 @@ def parse_float_seguro(val):
     s = str(val).strip()
     if s == "" or s.lower() == "nan":
         return None
-    # Trata vírgula decimal (ex.: "1.234,56" ou "12,34")
     if "," in s and "." in s:
         s = s.replace(".", "").replace(",", ".")
     elif "," in s:
@@ -179,7 +196,7 @@ def parse_float_seguro(val):
 
 
 def parse_cancelado_vias(val) -> bool:
-    """Retorna True se `Vias` for -1, caso contrário False."""
+    """Devolve True se `Vias` for -1; qualquer outra coisa devolve False."""
     if val is None or pd.isna(val):
         return False
     s = str(val).strip()
@@ -333,54 +350,99 @@ def carregar_clientes_supabase(sb: Client, page_size: int = 1000) -> pd.DataFram
     return df_sb
 
 
-# Lê o CSV do GitHub apenas para preparação e envio à tabela `vendas` no Supabase
 @st.cache_data
 def load_sage_csv_github(url):
-    df_temp = None
-    for sep in [";", ","]:
-        try:
-            df_temp = pd.read_csv(
-                url,
-                sep=sep,
-                encoding=ENCODING,
-                header=1,
-                engine="python",
-                on_bad_lines="skip",
-            )
-            if len(df_temp.columns) > 1:
-                break
-        except Exception:
-            continue
+    diag = {
+        "url": url,
+        "sep_usado": None,
+        "header_usado": None,
+        "tentativas": [],
+        "erro_geral": None,
+    }
 
-    if df_temp is None or df_temp.empty:
-        df_temp = pd.read_csv(
+    for header_opt in [1, 0, 2]:
+        for sep in [";", ",", "\t"]:
+            try:
+                df_try = pd.read_csv(
+                    url,
+                    sep=sep,
+                    encoding=ENCODING,
+                    header=header_opt,
+                    engine="python",
+                    on_bad_lines="skip",
+                )
+                cols_norm = [normalizar_nome_coluna(c) for c in df_try.columns]
+                match_score = sum(
+                    1
+                    for alvo in ["data", "doc", "valor", "vendedor", "cliente", "vias"]
+                    if any(alvo in cn for cn in cols_norm)
+                )
+                diag["tentativas"].append(
+                    {
+                        "header": header_opt,
+                        "sep": sep,
+                        "linhas": len(df_try),
+                        "colunas": list(df_try.columns),
+                        "score": match_score,
+                    }
+                )
+                if len(df_try.columns) > 1 and match_score >= 3:
+                    diag["sep_usado"] = sep
+                    diag["header_usado"] = header_opt
+                    return df_try, diag
+            except Exception as ex:
+                diag["tentativas"].append(
+                    {
+                        "header": header_opt,
+                        "sep": sep,
+                        "erro": str(ex),
+                    }
+                )
+
+    # Fallback se nenhum atingiu score >= 3, mas leu mais de 1 coluna
+    validas = [t for t in diag["tentativas"] if "linhas" in t and len(t.get("colunas", [])) > 1]
+    if validas:
+        melhor = max(validas, key=lambda x: x.get("score", 0))
+        df_fallback = pd.read_csv(
+            url,
+            sep=melhor["sep"],
+            encoding=ENCODING,
+            header=melhor["header"],
+            engine="python",
+            on_bad_lines="skip",
+        )
+        diag["sep_usado"] = melhor["sep"]
+        diag["header_usado"] = melhor["header"]
+        return df_fallback, diag
+
+    try:
+        df_last = pd.read_csv(
             url,
             sep=";",
             encoding=ENCODING,
             engine="python",
             on_bad_lines="skip",
         )
+        diag["sep_usado"] = ";"
+        diag["header_usado"] = 0
+        return df_last, diag
+    except Exception as ex_last:
+        diag["erro_geral"] = traceback.format_exc()
+        return pd.DataFrame(), diag
 
-    return df_temp
 
+def preparar_df_vendas_supabase(df_dados: pd.DataFrame, logs: list[str] | None = None) -> tuple[pd.DataFrame, dict]:
+    info_map = {
+        "colunas_csv": list(df_dados.columns) if df_dados is not None else [],
+        "mapeadas": {},
+        "nao_mapeadas": [],
+        "colunas_faltando_no_csv": [],
+    }
 
-def preparar_df_vendas_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
-    if df_dados.empty:
-        return pd.DataFrame(
-            columns=[
-                "data",
-                "doc",
-                "artigo",
-                "quantidade",
-                "valor",
-                "desconto",
-                "familia",
-                "nome",
-                "vendedor",
-                "numero_cliente",
-                "cancelado",
-            ]
-        )
+    if df_dados is None or df_dados.empty:
+        if logs is not None:
+            registrar_log_sage(logs, "DataFrame SAGE bruto está vazio.")
+        return pd.DataFrame(columns=COLUNAS_VENDAS_SUPA), info_map
 
     mapa_por_norm = {
         normalizar_nome_coluna(origem): destino
@@ -390,36 +452,35 @@ def preparar_df_vendas_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
     rename_dict = {}
     colunas_mapeadas = []
     for col in df_dados.columns:
-        destino = mapa_por_norm.get(normalizar_nome_coluna(col))
+        col_norm = normalizar_nome_coluna(col)
+        destino = mapa_por_norm.get(col_norm)
+        # Caso venha como "Artigo [Doc...]" ou "Quant [Doc...]" com prefixo
+        if not destino:
+            for prefixo, dest in mapa_por_norm.items():
+                if col_norm == prefixo or col_norm.startswith(prefixo + " "):
+                    destino = dest
+                    break
         if destino and destino not in rename_dict.values():
             rename_dict[col] = destino
             colunas_mapeadas.append(col)
+            info_map["mapeadas"][col] = destino
+        else:
+            info_map["nao_mapeadas"].append(col)
 
     df_prep = df_dados[colunas_mapeadas].rename(columns=rename_dict).copy()
 
-    # Garante todas as colunas previstas no esquema da tabela `vendas`
-    colunas_alvo = [
-        "data",
-        "doc",
-        "artigo",
-        "quantidade",
-        "valor",
-        "desconto",
-        "familia",
-        "nome",
-        "vendedor",
-        "numero_cliente",
-        "cancelado",
-    ]
-    for col in colunas_alvo:
+    for col in COLUNAS_VENDAS_SUPA:
         if col not in df_prep.columns:
             df_prep[col] = None
+            info_map["colunas_faltando_no_csv"].append(col)
 
     df_prep["data"] = df_prep["data"].apply(parse_data_iso)
 
     for col_txt in ["doc", "desconto", "familia", "nome", "vendedor"]:
         df_prep[col_txt] = df_prep[col_txt].apply(
-            lambda v: None if v is None or pd.isna(v) or str(v).strip() == "" or str(v).strip().lower() == "nan" else str(v).strip()
+            lambda v: None
+            if v is None or pd.isna(v) or str(v).strip() == "" or str(v).strip().lower() == "nan"
+            else str(v).strip()
         )
 
     for col_int in COLUNAS_INT_VENDAS:
@@ -430,7 +491,14 @@ def preparar_df_vendas_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
 
     df_prep["cancelado"] = df_prep["cancelado"].apply(parse_cancelado_vias).astype(bool)
 
-    return df_prep[colunas_alvo].copy()
+    if logs is not None:
+        registrar_log_sage(logs, f"Mapeamento aplicado: {info_map['mapeadas']}")
+        if info_map["nao_mapeadas"]:
+            registrar_log_sage(logs, f"Colunas do CSV não mapeadas: {info_map['nao_mapeadas']}")
+        if info_map["colunas_faltando_no_csv"]:
+            registrar_log_sage(logs, f"Colunas Supabase sem correspondência no CSV: {info_map['colunas_faltando_no_csv']}")
+
+    return df_prep[COLUNAS_VENDAS_SUPA].copy(), info_map
 
 
 def sanitizar_registos_vendas_supabase(df_prep: pd.DataFrame) -> list[dict]:
@@ -443,11 +511,9 @@ def sanitizar_registos_vendas_supabase(df_prep: pd.DataFrame) -> list[dict]:
             elif v is None or (isinstance(v, float) and pd.isna(v)):
                 limpo[k] = None
             elif k in COLUNAS_INT_VENDAS:
-                val_int = parse_inteiro_seguro(v)
-                limpo[k] = val_int
+                limpo[k] = parse_inteiro_seguro(v)
             elif k in COLUNAS_FLOAT_VENDAS:
-                val_flt = parse_float_seguro(v)
-                limpo[k] = val_flt
+                limpo[k] = parse_float_seguro(v)
             else:
                 txt = str(v).strip()
                 limpo[k] = None if txt == "" or txt.lower() == "nan" else txt
@@ -456,64 +522,91 @@ def sanitizar_registos_vendas_supabase(df_prep: pd.DataFrame) -> list[dict]:
 
 
 def limpar_e_reensirir_vendas_supabase(sb: Client, df_csv_sage: pd.DataFrame, batch_size: int = 500) -> dict:
-    df_prep = preparar_df_vendas_supabase(df_csv_sage)
+    logs: list[str] = []
+    registrar_log_sage(logs, "Iniciando processo de apagar e reenviar tabela `vendas`.")
+
+    df_prep, info_map = preparar_df_vendas_supabase(df_csv_sage, logs=logs)
     registos = sanitizar_registos_vendas_supabase(df_prep)
+    registrar_log_sage(logs, f"Total de registos prontos para envio: {len(registos)}")
 
-    # Apaga todos os registos existentes na tabela `vendas`
-    try:
-        sb.table("vendas").delete().not_.is_("id", "null").execute()
-    except Exception:
-        # Caso a tabela não tenha coluna `id`, apaga filtrando por `cancelado` (sempre booleano)
-        sb.table("vendas").delete().in_("cancelado", [True, False]).execute()
+    if not registos:
+        registrar_log_sage(logs, "ERRO: Nenhum registo válido gerado para inserir em `vendas`.")
+        raise ValueError("Nenhum registo válido foi gerado a partir do SAGE.csv.")
 
+    # 1. Apagar todos os registos existentes na tabela `vendas`
+    deletado = False
+    filtros_delete = [
+        ("id.not.is.null", lambda q: q.not_.is_("id", "null")),
+        ("cancelado.in.[True,False]", lambda q: q.in_("cancelado", [True, False])),
+        ("valor.gte.-999999999", lambda q: q.gte("valor", -999999999)),
+    ]
+
+    for nome_filtro, fn_filtro in filtros_delete:
+        try:
+            resp_del = fn_filtro(sb.table("vendas").delete()).execute()
+            registrar_log_sage(
+                logs,
+                f"DELETE executado com filtro `{nome_filtro}`. Linhas retornadas na resposta: {len(resp_del.data or [])}",
+            )
+            deletado = True
+            break
+        except Exception as err_del:
+            registrar_log_sage(logs, f"Falha no DELETE com filtro `{nome_filtro}`: {err_del}")
+
+    if not deletado:
+        raise RuntimeError("Não foi possível apagar os registos existentes da tabela `vendas`. Veja o log.")
+
+    # 2. Inserir em lotes com log detalhado por lote
     inseridos = 0
-    for i in range(0, len(registos), batch_size):
-        lote = registos[i : i + batch_size]
-        if lote:
-            sb.table("vendas").insert(lote).execute()
-            inseridos += len(lote)
+    total_lotes = (len(registos) + batch_size - 1) // batch_size
 
+    for idx_lote, i in enumerate(range(0, len(registos), batch_size), start=1):
+        lote = registos[i : i + batch_size]
+        try:
+            resp_ins = sb.table("vendas").insert(lote).execute()
+            qtd_ret = len(resp_ins.data or lote)
+            inseridos += qtd_ret
+            registrar_log_sage(logs, f"Lote {idx_lote}/{total_lotes}: {len(lote)} enviados, {qtd_ret} confirmados.")
+        except Exception as err_ins:
+            registrar_log_sage(logs, f"ERRO no lote {idx_lote}/{total_lotes}: {err_ins}")
+            registrar_log_sage(logs, f"Amostra do 1.º registo do lote com falha: {lote[0] if lote else 'vazio'}")
+            registrar_log_sage(logs, traceback.format_exc())
+            raise RuntimeError(f"Falha ao inserir lote {idx_lote}/{total_lotes} em `vendas`: {err_ins}")
+
+    registrar_log_sage(logs, f"Concluído com sucesso: {inseridos} registo(s) inserido(s) em `vendas`.")
     return {
         "avaliados": len(registos),
         "inseridos": inseridos,
+        "logs": logs,
+        "info_map": info_map,
     }
 
 
-def carregar_vendas_supabase(sb: Client, page_size: int = 1000) -> pd.DataFrame:
+def carregar_vendas_supabase(sb: Client, page_size: int = 1000) -> tuple[pd.DataFrame, str | None]:
     todos_registos = []
     inicio = 0
 
-    while True:
-        resposta = (
-            sb.table("vendas")
-            .select("*")
-            .range(inicio, inicio + page_size - 1)
-            .execute()
-        )
-        linhas = resposta.data or []
-        if not linhas:
-            break
+    try:
+        while True:
+            resposta = (
+                sb.table("vendas")
+                .select("*")
+                .range(inicio, inicio + page_size - 1)
+                .execute()
+            )
+            linhas = resposta.data or []
+            if not linhas:
+                break
 
-        todos_registos.extend(linhas)
-        if len(linhas) < page_size:
-            break
-        inicio += page_size
+            todos_registos.extend(linhas)
+            if len(linhas) < page_size:
+                break
+            inicio += page_size
+    except Exception as e:
+        return pd.DataFrame(columns=COLUNAS_VENDAS_SUPA), f"{e}\n{traceback.format_exc()}"
 
-    colunas_padrao = [
-        "data",
-        "doc",
-        "artigo",
-        "quantidade",
-        "valor",
-        "desconto",
-        "familia",
-        "nome",
-        "vendedor",
-        "numero_cliente",
-        "cancelado",
-    ]
     if not todos_registos:
-        return pd.DataFrame(columns=colunas_padrao)
+        return pd.DataFrame(columns=COLUNAS_VENDAS_SUPA), None
 
     df_sb = pd.DataFrame(todos_registos)
 
@@ -528,11 +621,11 @@ def carregar_vendas_supabase(sb: Client, page_size: int = 1000) -> pd.DataFrame:
     else:
         df_sb["cancelado"] = False
 
-    return df_sb
+    return df_sb, None
 
 
 def preparar_df_clientes_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
-    if df_dados.empty:
+    if df_dados is None or df_dados.empty:
         return pd.DataFrame()
 
     mapa_por_norm = {
@@ -546,7 +639,7 @@ def preparar_df_clientes_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
         if col == "Venda no Periodo":
             continue
         destino = mapa_por_norm.get(normalizar_nome_coluna(col))
-        if destino:
+        if destino and destino not in rename_dict.values():
             rename_dict[col] = destino
             colunas_mapeadas.append(col)
 
@@ -561,7 +654,6 @@ def preparar_df_clientes_supabase(df_dados: pd.DataFrame) -> pd.DataFrame:
         df_prep["cod_postal"] = df_prep["cod_postal"].apply(limpar_codigo_postal)
 
     df_prep["inactivo"] = None
-
     return df_prep
 
 
@@ -595,11 +687,7 @@ def obter_numeros_existentes_supabase(sb: Client, page_size: int = 1000) -> set[
 def sincronizar_clientes_csv_para_supabase(sb: Client, df_csv_clientes: pd.DataFrame, batch_size: int = 500) -> dict:
     df_prep = preparar_df_clientes_supabase(df_csv_clientes)
     if df_prep.empty:
-        return {
-            "avaliados": 0,
-            "inseridos": 0,
-            "atualizados": 0,
-        }
+        return {"avaliados": 0, "inseridos": 0, "atualizados": 0}
 
     if "numero" not in df_prep.columns:
         raise ValueError("A coluna mapeada 'numero' não foi encontrada para identificar o cliente.")
@@ -608,11 +696,7 @@ def sincronizar_clientes_csv_para_supabase(sb: Client, df_csv_clientes: pd.DataF
     registos = sanitizar_registos_supabase(df_prep.to_dict(orient="records"))
 
     if not registos:
-        return {
-            "avaliados": 0,
-            "inseridos": 0,
-            "atualizados": 0,
-        }
+        return {"avaliados": 0, "inseridos": 0, "atualizados": 0}
 
     inseridos = sum(1 for r in registos if str(r["numero"]) not in numeros_existentes)
     atualizados = len(registos) - inseridos
@@ -628,13 +712,29 @@ def sincronizar_clientes_csv_para_supabase(sb: Client, df_csv_clientes: pd.DataF
     }
 
 
+# ==============================================================================
+# INICIALIZAÇÃO E CARREGAMENTO ISOLADO
+# ==============================================================================
 supabase = init_supabase()
 
 try:
-    # 1. Processamento principal a partir das tabelas `clientes` e `vendas` no Supabase
     df_clientes = carregar_clientes_supabase(supabase)
-    df_vendas = carregar_vendas_supabase(supabase)
+except Exception as e:
+    st.error(f"Erro ao carregar `clientes` do Supabase: {e}")
+    df_clientes = pd.DataFrame()
 
+df_vendas, erro_leitura_vendas = carregar_vendas_supabase(supabase)
+if erro_leitura_vendas:
+    st.warning("Não foi possível ler a tabela `vendas` no Supabase agora (verifique o log de vendas abaixo).")
+
+
+# ==============================================================================
+# FILTROS E CRUZAMENTO (NUNCA BLOQUEIAM OS BOTÕES)
+# ==============================================================================
+df_clientes_vendas_final = pd.DataFrame()
+df_vendas_exibicao = pd.DataFrame()
+
+try:
     col_zona_cli = next(
         (c for c in df_clientes.columns if "descrição" in c.strip().lower() and "zona" in c.strip().lower()),
         None,
@@ -664,7 +764,9 @@ try:
         min_date = datetime.now() - timedelta(days=90)
         max_date = datetime.now()
 
-    # --- PAINEL LATERAL ---
+    if min_date > max_date:
+        min_date, max_date = max_date, min_date
+
     st.sidebar.header("🎚️ Filtros")
 
     vendedores_selecionados = []
@@ -691,13 +793,13 @@ try:
 
     st.sidebar.markdown("---")
 
-    default_start = max(min_date, max_date - timedelta(days=90))
+    default_start = min(max(min_date, max_date - timedelta(days=90)), max_date)
     default_end = max_date
     intervalo_datas = st.sidebar.date_input(
         "📅 Intervalo de Datas",
-        value=(default_start, default_end),
-        min_value=min_date,
-        max_value=max_date,
+        value=(default_start.date(), default_end.date()),
+        min_value=min_date.date(),
+        max_value=max_date.date(),
     )
 
     docs_selecionados = []
@@ -714,7 +816,6 @@ try:
 
     excluir_cancelados = st.sidebar.checkbox("🚫 Excluir documentos cancelados (`Vias = -1`)", value=True)
 
-    # --- APLICAÇÃO DOS FILTROS EM VENDAS (TABELA SUPABASE) ---
     if excluir_cancelados and "cancelado" in df_vendas_filt.columns and not df_vendas_filt.empty:
         df_vendas_filt = df_vendas_filt[~df_vendas_filt["cancelado"].astype(bool)]
     if col_doc_vendas and docs_selecionados and not df_vendas_filt.empty:
@@ -730,12 +831,10 @@ try:
                     & (df_vendas_filt[col_data_vendas] <= pd.to_datetime(d_fim))
                 ]
 
-    # --- APLICAÇÃO DOS FILTROS EM CLIENTES (TABELA SUPABASE) ---
     df_clientes_filt = df_clientes.copy()
     if col_zona_cli and zonas_cli_selecionadas and not df_clientes_filt.empty:
         df_clientes_filt = df_clientes_filt[df_clientes_filt[col_zona_cli].astype(str).isin(zonas_cli_selecionadas)]
 
-    # --- CRUZAÇÃO E DATAFRAME FINAL ---
     col_cliente_clientes = next(
         (c for c in df_clientes_filt.columns if c.strip().lower() in ["numero", "número", "cliente"]),
         None,
@@ -775,23 +874,28 @@ try:
     else:
         df_clientes_vendas_final = df_clientes_vendas
 
-    colunas_desejadas = [
-        c
-        for c in ["data", "doc", "artigo", "quantidade", "valor", "desconto", "familia", "nome", "vendedor", "numero_cliente", "cancelado"]
-        if c in df_vendas_filt.columns
-    ]
+    colunas_desejadas = [c for c in COLUNAS_VENDAS_SUPA if c in df_vendas_filt.columns]
     df_vendas_exibicao = df_vendas_filt[colunas_desejadas] if colunas_desejadas else df_vendas_filt
 
-    # --- EXIBIÇÃO NA INTERFACE ---
-    st.subheader("📁 Clientes com Venda no Período (Fontes: Tabelas `clientes` e `vendas` no Supabase)")
-    st.success(
-        f"Dados carregados do Supabase e cruzados com sucesso! ({len(df_clientes_vendas_final)} registos exibidos)"
-    )
-    st.dataframe(df_clientes_vendas_final, use_container_width=True)
+except Exception as e_filtros:
+    st.error(f"Erro ao aplicar filtros ou cruzamento: {e_filtros}")
+    with st.expander("Detalhes técnicos (Filtros / Cruzamento)"):
+        st.code(traceback.format_exc())
 
-    st.markdown("---")
 
-    st.subheader("☁️ Subir / Sincronizar CSV de Clientes do GitHub para o Supabase (`numero` único)")
+# ==============================================================================
+# EXIBIÇÃO PRINCIPAL
+# ==============================================================================
+st.subheader("📁 Clientes com Venda no Período (Fontes: Tabelas `clientes` e `vendas` no Supabase)")
+st.dataframe(df_clientes_vendas_final, use_container_width=True)
+
+st.markdown("---")
+
+# ==============================================================================
+# SECÇÃO 1: CLIENTES (CSV -> SUPABASE)
+# ==============================================================================
+st.subheader("☁️ Subir / Sincronizar CSV de Clientes do GitHub para o Supabase (`numero` único)")
+try:
     df_csv_github, colunas_cli_em_falta = load_clientes_csv_github(URL_CLIENTES)
     if colunas_cli_em_falta:
         st.warning(
@@ -801,70 +905,128 @@ try:
 
     df_preview_sb = preparar_df_clientes_supabase(df_csv_github)
     st.caption(
-        f"Fonte GitHub (`clientes.csv`): {len(df_preview_sb)} registo(s) único(s) por `numero`. "
-        "Novos `numero` são inseridos; `numero` já existentes atualizam os restantes campos; `inactivo` vai sempre como `NULL`."
+        f"Fonte GitHub (`clientes.csv`): {len(df_preview_sb)} registo(s) único(s) por `numero`."
     )
     if not df_preview_sb.empty:
         st.dataframe(df_preview_sb.head(5), use_container_width=True)
 
-    if st.button("🚀 Subir / Atualizar clientes do CSV para o Supabase", type="primary"):
-        try:
-            res = sincronizar_clientes_csv_para_supabase(supabase, df_csv_github)
-            st.session_state["resultado_supabase"] = {"ok": True, "dados": res}
-            st.rerun()
-        except Exception as erro_envio:
-            st.session_state["resultado_supabase"] = {"ok": False, "erro": str(erro_envio)}
+    if st.button("🚀 Subir / Atualizar clientes do CSV para o Supabase", type="primary", key="btn_sync_clientes"):
+        res_cli = sincronizar_clientes_csv_para_supabase(supabase, df_csv_github)
+        st.session_state["resultado_supabase"] = {"ok": True, "dados": res_cli}
+        st.rerun()
 
     if "resultado_supabase" in st.session_state:
-        estado = st.session_state["resultado_supabase"]
-        if estado["ok"]:
-            dados_res = estado["dados"]
+        estado_cli = st.session_state["resultado_supabase"]
+        if estado_cli["ok"]:
+            d_cli = estado_cli["dados"]
             st.success(
-                f"Sincronização concluída! {dados_res['inseridos']} novo(s) adicionado(s) e "
-                f"{dados_res['atualizados']} existente(s) atualizado(s) (de {dados_res['avaliados']} avaliados)."
+                f"Sincronização concluída! {d_cli['inseridos']} novo(s) adicionado(s) e "
+                f"{d_cli['atualizados']} existente(s) atualizado(s) (de {d_cli['avaliados']} avaliados)."
             )
         else:
-            st.error(f"Erro ao sincronizar com a tabela `clientes` do Supabase: {estado['erro']}")
+            st.error(f"Erro ao sincronizar `clientes`: {estado_cli['erro']}")
+except Exception as err_cli:
+    st.error(f"Erro na secção de clientes: {err_cli}")
+    with st.expander("Log de erro - Clientes"):
+        st.code(traceback.format_exc())
 
-    st.markdown("---")
+st.markdown("---")
 
-    st.subheader("☁️ Apagar e Reenviar CSV SAGE para a Tabela `vendas` no Supabase")
-    df_csv_sage = load_sage_csv_github(URL_SAGE)
-    df_preview_vendas = preparar_df_vendas_supabase(df_csv_sage)
-    st.caption(
-        f"Fonte GitHub (`SAGE.csv`): {len(df_preview_vendas)} linha(s) mapeada(s) para `vendas`. "
-        "`Vias == -1` define `cancelado = True` (qualquer outro valor define `cancelado = False`). "
-        "Ao clicar no botão, toda a tabela `vendas` é apagada e reenviada."
+# ==============================================================================
+# SECÇÃO 2: SAGE -> SUPABASE `vendas` (BOTÃO SEMPRE RENDERIZADO + LOG COMPLETO)
+# ==============================================================================
+st.subheader("☁️ Apagar e Reenviar CSV SAGE para a Tabela `vendas` no Supabase")
+
+logs_sage: list[str] = []
+df_csv_sage = pd.DataFrame()
+diag_sage = {}
+df_preview_vendas = pd.DataFrame(columns=COLUNAS_VENDAS_SUPA)
+info_map_sage = {}
+
+try:
+    df_csv_sage, diag_sage = load_sage_csv_github(URL_SAGE)
+    registrar_log_sage(
+        logs_sage,
+        f"Leitura SAGE.csv: {len(df_csv_sage)} linha(s), header={diag_sage.get('header_usado')}, sep={repr(diag_sage.get('sep_usado'))}",
     )
-    if not df_preview_vendas.empty:
-        st.dataframe(df_preview_vendas.head(5), use_container_width=True)
+    if diag_sage.get("erro_geral"):
+        registrar_log_sage(logs_sage, f"Erro geral na leitura do CSV: {diag_sage['erro_geral']}")
 
-    if st.button("🔄 Apagar e Reenviar vendas do CSV para o Supabase", type="secondary"):
-        try:
-            res_vendas = limpar_e_reensirir_vendas_supabase(supabase, df_csv_sage)
-            st.session_state["resultado_vendas_supabase"] = {"ok": True, "dados": res_vendas}
-            st.rerun()
-        except Exception as erro_vendas:
-            st.session_state["resultado_vendas_supabase"] = {"ok": False, "erro": str(erro_vendas)}
+    df_preview_vendas, info_map_sage = preparar_df_vendas_supabase(df_csv_sage, logs=logs_sage)
+except Exception as err_prep_sage:
+    registrar_log_sage(logs_sage, f"Falha ao ler/preparar SAGE.csv: {err_prep_sage}")
+    registrar_log_sage(logs_sage, traceback.format_exc())
+    st.error(f"Falha ao ler ou mapear o ficheiro SAGE.csv: {err_prep_sage}")
 
-    if "resultado_vendas_supabase" in st.session_state:
-        estado_v = st.session_state["resultado_vendas_supabase"]
-        if estado_v["ok"]:
-            dados_v = estado_v["dados"]
-            st.success(
-                f"Tabela `vendas` atualizada com sucesso! {dados_v['inseridos']} registo(s) inserido(s) "
-                f"(de {dados_v['avaliados']} avaliados)."
-            )
-        else:
-            st.error(f"Erro ao apagar/reenviar a tabela `vendas` no Supabase: {estado_v['erro']}")
-            
-st.write("Colunas lidas no SAGE.csv:", list(df_csv_sage.columns))
-st.write("Linhas lidas no CSV:", len(df_csv_sage), "| Linhas preparadas:", len(df_preview_vendas))
-    st.markdown("---")
+st.caption(
+    f"Fonte GitHub (`SAGE.csv`): {len(df_preview_vendas)} linha(s) preparada(s) para `vendas`. "
+    "`Vias == -1` -> `cancelado = True`; qualquer outro valor -> `cancelado = False`."
+)
 
-    st.subheader("📁 Vendas (Fonte: Tabela `vendas` no Supabase - Filtrado)")
-    st.success(f"Vendas carregadas do Supabase com sucesso! ({len(df_vendas_exibicao)} linhas exibidas)")
-    st.dataframe(df_vendas_exibicao, use_container_width=True)
+if not df_preview_vendas.empty:
+    st.dataframe(df_preview_vendas.head(5), use_container_width=True)
 
-except Exception as e:
-    st.error(f"Erro ao carregar ou processar os dados: {e}")
+# Botão SEMPRE renderizado na tela
+clicou_sage = st.button(
+    "🔄 Apagar e Reenviar vendas do CSV para o Supabase",
+    type="secondary",
+    key="btn_reenviar_vendas_sage",
+)
+
+if clicou_sage:
+    try:
+        res_vendas = limpar_e_reensirir_vendas_supabase(supabase, df_csv_sage)
+        logs_sage.extend(res_vendas.get("logs", []))
+        st.session_state["resultado_vendas_supabase"] = {
+            "ok": True,
+            "dados": res_vendas,
+            "logs": logs_sage,
+        }
+        st.rerun()
+    except Exception as err_exec_sage:
+        registrar_log_sage(logs_sage, f"EXCEÇÃO ao apagar/reenviar `vendas`: {err_exec_sage}")
+        registrar_log_sage(logs_sage, traceback.format_exc())
+        st.session_state["resultado_vendas_supabase"] = {
+            "ok": False,
+            "erro": str(err_exec_sage),
+            "logs": logs_sage,
+        }
+
+if "resultado_vendas_supabase" in st.session_state:
+    estado_v = st.session_state["resultado_vendas_supabase"]
+    if estado_v.get("logs"):
+        logs_sage = estado_v["logs"]
+    if estado_v["ok"]:
+        d_v = estado_v["dados"]
+        st.success(
+            f"Tabela `vendas` atualizada com sucesso! {d_v['inseridos']} registo(s) inserido(s) "
+            f"(de {d_v['avaliados']} avaliados)."
+        )
+    else:
+        st.error(f"Erro ao apagar/reenviar a tabela `vendas` no Supabase: {estado_v['erro']}")
+
+with st.expander("📋 Log de Diagnóstico / Erros do SAGE (`vendas`)", expanded=bool(logs_sage and ("resultado_vendas_supabase" in st.session_state and not st.session_state["resultado_vendas_supabase"]["ok"]))):
+    if logs_sage:
+        st.code("\n".join(logs_sage), language="text")
+    else:
+        st.info("Sem registos de log ainda.")
+
+    if erro_leitura_vendas:
+        st.markdown("**Erro ao consultar `vendas` no Supabase:**")
+        st.code(erro_leitura_vendas, language="text")
+
+    if diag_sage:
+        st.markdown("**Diagnóstico de leitura do CSV (`load_sage_csv_github`):**")
+        st.json(diag_sage)
+
+    if info_map_sage:
+        st.markdown("**Detalhes do mapeamento de colunas:**")
+        st.json(info_map_sage)
+
+st.markdown("---")
+
+# ==============================================================================
+# SECÇÃO 3: TABELA VENDAS FINAL (DO SUPABASE)
+# ==============================================================================
+st.subheader("📁 Vendas (Fonte: Tabela `vendas` no Supabase - Filtrado)")
+st.dataframe(df_vendas_exibicao, use_container_width=True)

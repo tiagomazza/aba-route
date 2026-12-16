@@ -109,6 +109,18 @@ COLUNAS_VENDAS_SUPA = [
 ]
 
 
+def formatar_euros(valor: float) -> str:
+    """Formata um número float no padrão financeiro europeu em euros (ex: 1.234,56 €)."""
+    try:
+        val = float(valor)
+    except (TypeError, ValueError):
+        val = 0.0
+    texto = f"{val:,.2f}"
+    # Converte separadores de 1,234.56 para 1.234,56
+    texto = texto.replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"{texto} €"
+
+
 def registrar_log(logs: list[str], mensagem: str) -> None:
     ts = datetime.now().strftime("%H:%M:%S")
     logs.append(f"[{ts}] {mensagem}")
@@ -363,7 +375,6 @@ def buscar_clientes_filtrados(
     if zonas:
         query = query.in_("localidade", list(zonas))
     if prefixo_cp:
-        # Se cod_postal for numérico ou texto no Postgres, tenta filtrar por texto/faixa se possível
         cp_limpo = limpar_codigo_postal(prefixo_cp)
         if cp_limpo:
             query = query.ilike("cod_postal", f"{cp_limpo}%")
@@ -371,7 +382,6 @@ def buscar_clientes_filtrados(
     try:
         registos = _paginar_query_supabase(query)
     except Exception:
-        # Fallback caso `cod_postal` seja coluna inteira e não aceite `ilike` diretamente
         query_base = _sb.table("clientes").select(",".join(COLUNAS_CLIENTES_SUPA))
         if vendedores:
             query_base = query_base.in_("vendedor", list(vendedores))
@@ -903,7 +913,7 @@ if isinstance(intervalo_datas, (list, tuple)) and len(intervalo_datas) == 2:
         data_fim_str = d_fim.strftime("%Y-%m-%d")
 
 df_clientes_vendas_final = pd.DataFrame()
-df_vendas_exibicao = pd.DataFrame()
+df_vendas_filt = pd.DataFrame()
 erro_leitura_vendas = None
 
 try:
@@ -948,7 +958,7 @@ try:
 
         df_com_mov = (
             df_clientes_vendas[df_clientes_vendas["Venda no Periodo"] > 0]
-            .sort_values(by="Venda no Periodo", ascending=False)
+            .sort_values(by=["Venda no Periodo", "nome"], ascending=[False, True])
             .head(qtd_com_mov)
         )
         df_sem_mov = (
@@ -957,10 +967,12 @@ try:
             .head(qtd_sem_mov)
         )
 
-        df_clientes_vendas_final = pd.concat([df_com_mov, df_sem_mov]).reset_index(drop=True)
-
-    colunas_desejadas = [c for c in COLUNAS_VENDAS_SUPA if c in df_vendas_filt.columns]
-    df_vendas_exibicao = df_vendas_filt[colunas_desejadas] if colunas_desejadas else df_vendas_filt
+        # Ordena o resultado final pelo valor de venda (maior -> menor)
+        df_clientes_vendas_final = (
+            pd.concat([df_com_mov, df_sem_mov])
+            .sort_values(by=["Venda no Periodo", "nome"], ascending=[False, True])
+            .reset_index(drop=True)
+        )
 
 except Exception as e_filtros:
     st.error(f"Erro ao aplicar filtros ou cruzamento: {e_filtros}")
@@ -969,10 +981,62 @@ except Exception as e_filtros:
 
 
 # ==============================================================================
-# 3. EXIBIÇÃO PRINCIPAL (DADOS DO SUPABASE)
+# 3. EXIBIÇÃO PRINCIPAL (LISTA COM INDICADOR, NOME, VALOR EM € E BOTÃO DETALHES)
 # ==============================================================================
-st.subheader("📁 Clientes com Venda no Período (Fontes: Tabelas `clientes` e `vendas` no Supabase)")
-st.dataframe(df_clientes_vendas_final, use_container_width=True)
+st.subheader("📁 Clientes Ordenados por Valor de Venda")
+
+if df_clientes_vendas_final.empty:
+    st.info("Nenhum cliente encontrado para os filtros selecionados.")
+else:
+    for idx, row in df_clientes_vendas_final.iterrows():
+        valor_venda = float(row.get("Venda no Periodo", 0.0) or 0.0)
+        icone = "🟢" if valor_venda > 0 else "🔴"
+        nome_cliente = str(row.get("nome", "")).strip() or "(Sem nome)"
+        valor_fmt = formatar_euros(valor_venda)
+        num_cli = str(row.get("numero", "")).strip()
+
+        col_info, col_btn = st.columns([4, 1.2])
+
+        with col_info:
+            st.markdown(f"**{icone} {nome_cliente}** — `{valor_fmt}`")
+
+        with col_btn:
+            chave_detalhe = f"mostrar_detalhe_{num_cli}_{idx}"
+            if chave_detalhe not in st.session_state:
+                st.session_state[chave_detalhe] = False
+
+            rotulo_btn = "🔼 Ocultar detalhes" if st.session_state[chave_detalhe] else "🔍 Ver detalhes"
+            if st.button(rotulo_btn, key=f"btn_{chave_detalhe}", use_container_width=True):
+                st.session_state[chave_detalhe] = not st.session_state[chave_detalhe]
+                st.rerun()
+
+        if st.session_state.get(chave_detalhe, False):
+            with st.container(border=True):
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    st.write(f"**Nº Cliente:** {num_cli or '—'}")
+                    st.write(f"**Vendedor:** {row.get('vendedor') or '—'}")
+                with c2:
+                    st.write(f"**Localidade:** {row.get('localidade') or '—'}")
+                    st.write(f"**Cód. Postal:** {row.get('cod_postal') or '—'}")
+                with c3:
+                    st.write(f"**Telefone:** {row.get('telefone') or '—'}")
+                    st.write(f"**Telemóvel:** {row.get('telemovel') or '—'}")
+
+                st.write(f"**Morada:** {row.get('morada') or '—'}")
+
+                # Mostra também os documentos de venda do cliente no período selecionado
+                if not df_vendas_filt.empty and num_cli:
+                    vendas_cli = df_vendas_filt[df_vendas_filt["numero_cliente"] == num_cli]
+                    if not vendas_cli.empty:
+                        st.caption("Movimentos no período selecionado:")
+                        cols_mov = [
+                            c for c in ["data", "doc", "numero_doc", "artigo", "nome", "quantidade", "valor"]
+                            if c in vendas_cli.columns
+                        ]
+                        st.dataframe(vendas_cli[cols_mov], use_container_width=True, hide_index=True)
+
+        st.divider()
 
 st.markdown("---")
 
